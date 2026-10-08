@@ -15,7 +15,7 @@ concurrency:
 jobs:
   backend:
     name: Backend (go test)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, buildbox]
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -32,7 +32,7 @@ jobs:
 
   backend-vulncheck:
     name: Backend (govulncheck)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, buildbox]
     timeout-minutes: 20
     steps:
       - name: Checkout
@@ -54,7 +54,7 @@ jobs:
 
   frontend:
     name: Frontend (lint + build)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, buildbox]
     timeout-minutes: 20
     defaults:
       run:
@@ -81,7 +81,7 @@ jobs:
 
   postgres-integration:
     name: Postgres integration (migrate)
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, buildbox]
     timeout-minutes: 20
     services:
       postgres:
@@ -91,15 +91,12 @@ jobs:
           POSTGRES_PASSWORD: orchard
           POSTGRES_DB: orchard_ci
         ports:
-          - 5432:5432
+          - 5432/tcp
         options: >-
           --health-cmd "pg_isready -U orchard -d orchard_ci"
           --health-interval 5s
           --health-timeout 5s
           --health-retries 20
-    env:
-      ORCHARD_DB_DRIVER: postgres
-      ORCHARD_DB_DSN: postgres://orchard:orchard@localhost:5432/orchard_ci?sslmode=disable
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -111,6 +108,9 @@ jobs:
           cache: true
 
       - name: Run Postgres migration smoke test
+        env:
+          ORCHARD_DB_DRIVER: postgres
+          ORCHARD_DB_DSN: postgres://orchard:orchard@localhost:${{ job.services.postgres.ports['5432'] }}/orchard_ci?sslmode=disable
         run: |
           go run ./cmd/orchard migrate
           go run ./cmd/orchard migrate

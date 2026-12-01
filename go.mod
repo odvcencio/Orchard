@@ -9,7 +9,7 @@ require (
 	github.com/jackc/pgx/v5 v5.8.0
 	github.com/klauspost/compress v1.18.4
 	github.com/odvcencio/canopy v0.15.0
-	github.com/odvcencio/gotreesitter v0.13.0
+	github.com/odvcencio/gotreesitter v0.59.0
 	github.com/odvcencio/graft v0.2.6-0.20260304063020-bf17b7cc5d5d
 	github.com/prometheus/client_golang v1.23.2
 	go.opentelemetry.io/otel v1.40.0
@@ -22,15 +22,7 @@ require (
 	modernc.org/sqlite v1.37.1
 )
 
-// Use the active local gotreesitter branch during parity work.
-replace github.com/odvcencio/gotreesitter => /home/draco/work/gotreesitter
-
-replace github.com/odvcencio/canopy => ../canopy
-
-replace github.com/odvcencio/graft => ../graft
-
 require (
-	github.com/BurntSushi/toml v1.6.0 // indirect
 	github.com/beorn7/perks v1.0.1 // indirect
 	github.com/cenkalti/backoff/v5 v5.0.3 // indirect
 	github.com/cespare/xxhash/v2 v2.3.0 // indirect
@@ -49,6 +41,7 @@ require (
 	github.com/mitchellh/mapstructure v1.5.0 // indirect
 	github.com/munnerz/goautoneg v0.0.0-20191010083416-a7dc8b61c822 // indirect
 	github.com/ncruces/go-strftime v0.1.9 // indirect
+	github.com/odvcencio/gts-suite v0.5.0 // indirect
 	github.com/prometheus/client_model v0.6.2 // indirect
 	github.com/prometheus/common v0.66.1 // indirect
 	github.com/prometheus/procfs v0.16.1 // indirect

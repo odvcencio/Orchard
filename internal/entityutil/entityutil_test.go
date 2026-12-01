@@ -70,7 +70,7 @@ func TestExtractAndWriteEntityListSkipsUnsupportedFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	listHash, ok, err := ExtractAndWriteEntityList(store.Objects, "notes.txt", blobHash)
+	listHash, ok, err := ExtractAndWriteEntityList(store.Objects, "notes.unsupported", blobHash)
 	if err != nil {
 		t.Fatal(err)
 	}

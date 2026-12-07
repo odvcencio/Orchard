@@ -149,6 +149,7 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 	br := bufio.NewReader(r)
 
 	var updates []refUpdate
+	shallowCommits := make(map[string]bool)
 	useSideband := false
 	firstCommand := true
 
@@ -156,14 +157,20 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 		line, err := githttp.ReadPktLine(br)
 		if err != nil {
 			if isRequestTooLarge(err) {
-				return writeReceivePackError(w, "request too large", false)
+				return writeReceivePackError(w, "request too large", useSideband)
 			}
-			return writeReceivePackError(w, "protocol error", false)
+			return writeReceivePackError(w, "protocol error", useSideband)
 		}
 		if line == nil {
 			break // flush
 		}
-		raw := strings.TrimRight(string(line), "\n")
+		raw := strings.TrimRight(string(line), "\r\n")
+		if strings.HasPrefix(raw, "shallow ") {
+			if oid := strings.TrimSpace(strings.TrimPrefix(raw, "shallow ")); oid != "" {
+				shallowCommits[oid] = true
+			}
+			continue
+		}
 		s := raw
 		if firstCommand {
 			payload, caps := githttp.SplitPktPayloadAndCapabilities(raw)
@@ -186,9 +193,9 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 	packData, err := io.ReadAll(br)
 	if err != nil {
 		if isRequestTooLarge(err) {
-			return writeReceivePackError(w, "request too large", false)
+			return writeReceivePackError(w, "request too large", useSideband)
 		}
-		return writeReceivePackError(w, "read packfile error", false)
+		return writeReceivePackError(w, "read packfile error", useSideband)
 	}
 
 	if len(packData) > 0 {
@@ -308,9 +315,9 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 					progress = true
 
 				case OBJ_COMMIT:
-					gotCommit, err := parseGitCommit(obj.Data, func(gitHash string) (string, error) {
+					gotCommit, err := parseGitCommitWithOptions(obj.Data, func(gitHash string) (string, error) {
 						return resolveGotHash(gitHash, "")
-					})
+					}, shallowCommits[string(gitHash)])
 					if err != nil {
 						if errors.Is(err, sql.ErrNoRows) {
 							nextDeferred = append(nextDeferred, obj)
@@ -766,10 +773,11 @@ func sendUploadPackError(w io.Writer, errMsg string, useSideband bool) {
 }
 
 func sendReceivePackResult(w io.Writer, errMsg string, updates []refUpdate, refErrors map[string]string, useSideband bool) {
-	writeReceivePackLine(w, "unpack ok\n", useSideband)
 	if errMsg != "" {
-		writeReceivePackLine(w, fmt.Sprintf("unpack %s\n", errMsg), useSideband)
+		msg := strings.TrimPrefix(errMsg, "unpack ")
+		writeReceivePackLine(w, fmt.Sprintf("unpack %s\n", msg), useSideband)
 	} else {
+		writeReceivePackLine(w, "unpack ok\n", useSideband)
 		for _, u := range updates {
 			if msg, failed := refErrors[u.refName]; failed && msg != "" {
 				writeReceivePackLine(w, fmt.Sprintf("ng %s %s\n", u.refName, msg), useSideband)

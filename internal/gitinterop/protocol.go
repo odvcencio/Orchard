@@ -3,6 +3,7 @@ package gitinterop
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -258,6 +259,10 @@ func parseGitTree(data []byte, resolveGotHash func(gitHash, mode string) (string
 
 // parseGitCommit converts git commit text to a Got CommitObj.
 func parseGitCommit(data []byte, resolveGotHash func(gitHash string) (string, error)) (*object.CommitObj, error) {
+	return parseGitCommitWithOptions(data, resolveGotHash, false)
+}
+
+func parseGitCommitWithOptions(data []byte, resolveGotHash func(gitHash string) (string, error), allowMissingParents bool) (*object.CommitObj, error) {
 	lines := strings.Split(string(data), "\n")
 	c := &object.CommitObj{}
 	inBody := false
@@ -286,6 +291,9 @@ func parseGitCommit(data []byte, resolveGotHash func(gitHash string) (string, er
 		case "parent":
 			gotHash, err := resolveGotHash(parts[1])
 			if err != nil {
+				if allowMissingParents && errors.Is(err, sql.ErrNoRows) {
+					continue
+				}
 				return nil, fmt.Errorf("missing parent hash mapping %s: %w", parts[1], err)
 			}
 			c.Parents = append(c.Parents, object.Hash(gotHash))

@@ -90,13 +90,15 @@ func (u *UI) pageHome(ctx *server.Context) gosx.Node {
 	}
 
 	quickStartGit := "git remote add orchard https://orchard.m31labs.dev/git/you/repo.git\ngit push orchard main --tags"
-	quickStartSnippet := "# 1. Start immediately with standard Git (auto-mirror to GitHub in Settings)\n" +
+	quickStartSnippet := "# 1. Push any Git repo (mirror to GitHub in Settings)\n" +
 		quickStartGit + "\n\n" +
-		"# 2. Or push a structural search index & connect coding agents over MCP\n" +
+		"# 2. Connect coding agents over MCP\n" +
 		"graft push origin main --with-index\n" +
-		"graft mcp serve --watch --relay-url https://orchard.m31labs.dev/graft/you/repo\n\n" +
-		"# 3. Or self-host the single binary in 60 seconds (SQLite default, zero Node.js)\n" +
-		"ORCHARD_JWT_SECRET=$(openssl rand -hex 32) orchard serve"
+		"graft mcp serve --watch \\\n" +
+		"  --relay-url https://orchard.m31labs.dev/graft/you/repo\n\n" +
+		"# 3. Or self-host the single binary in 60s\n" +
+		"ORCHARD_JWT_SECRET=$(openssl rand -hex 32) \\\n" +
+		"  orchard serve"
 
 	body := gosx.Fragment(
 		// ── Hero Section ───────────────────────────────────────────────────
@@ -237,12 +239,12 @@ func (u *UI) pageHome(ctx *server.Context) gosx.Node {
 								gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/mcp"), gosx.Attr("class", "btn btn-ghost")), gosx.Text("MCP Guide")),
 							),
 						),
-						gosx.El("div", gosx.Attrs(gosx.Attr("class", "code-frame")),
-							gosx.El("div", gosx.Attrs(gosx.Attr("class", "code-toolbar")),
+						gosx.El("div", gosx.Attrs(gosx.Attr("class", "code-frame"), gosx.Attr("style", "min-width:0")),
+							gosx.El("div", gosx.Attrs(gosx.Attr("class", "code-toolbar"), gosx.Attr("style", "position:static")),
 								gosx.El("span", gosx.Attrs(gosx.Attr("class", "mono")), gosx.Text("Quick Start")),
 								gosx.El("button", gosx.Attrs(gosx.Attr("type", "button"), gosx.Attr("class", "btn btn-sm"), gosx.Attr("data-copy", quickStartGit)), gosx.Text("Copy git push")),
 							),
-							gosx.El("pre", gosx.Attrs(gosx.Attr("class", "mono"), gosx.Attr("style", "margin:0;padding:1rem;font-size:0.79rem;overflow-x:auto")),
+							gosx.El("pre", gosx.Attrs(gosx.Attr("class", "mono"), gosx.Attr("style", "margin:0;padding:1rem;font-size:0.78rem;line-height:1.55;overflow-x:auto")),
 								gosx.Text(quickStartSnippet),
 							),
 						),

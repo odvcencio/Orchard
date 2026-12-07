@@ -91,20 +91,76 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 		}
 	}
 
-	// Cross-repository semantic code & symbol search (bounded concurrency + timeout).
+	// Cross-repository symbol + semantic code search (bounded concurrency + timeout).
 	if ql != "" && (scope == "all" || scope == "code") && u.deps.CodeIntelSvc != nil && len(allPublicRepos) > 0 {
 		searchRepos := allPublicRepos
 		if len(searchRepos) > 8 {
 			searchRepos = searchRepos[:8]
 		}
-		searchCtx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		searchCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
 
 		var (
-			wg  sync.WaitGroup
-			mu  sync.Mutex
-			sem = make(chan struct{}, 4)
+			wg   sync.WaitGroup
+			mu   sync.Mutex
+			seen = make(map[string]int)
+			sem  = make(chan struct{}, 4)
 		)
+		addHit := func(hit codeHit) {
+			key := fmt.Sprintf("%s/%s:%s:%s:%d", hit.Owner, hit.Repo, hit.File, hit.Name, hit.StartLine)
+			mu.Lock()
+			if idx, ok := seen[key]; ok {
+				if hit.Score > matchedCode[idx].Score {
+					matchedCode[idx].Score = hit.Score
+				}
+				if matchedCode[idx].Language == "" && hit.Language != "" {
+					matchedCode[idx].Language = hit.Language
+				}
+			} else {
+				seen[key] = len(matchedCode)
+				matchedCode = append(matchedCode, hit)
+			}
+			mu.Unlock()
+		}
+
+		// Fast path: persisted symbol/entity search across public repos.
+		symQuery := q
+		if !strings.ContainsAny(q, " :*?") {
+			symQuery = "*" + q + "*"
+		}
+		for _, repo := range searchRepos {
+			wg.Add(1)
+			go func(rp models.Repository) {
+				defer wg.Done()
+				ref := nonEmpty(rp.DefaultBranch, "main")
+				if syms, err := u.deps.CodeIntelSvc.SearchSymbols(searchCtx, rp.OwnerName, rp.Name, ref, symQuery); err == nil {
+					for i, s := range syms {
+						if i >= 6 {
+							break
+						}
+						score := float32(0.85)
+						if strings.EqualFold(s.Name, q) {
+							score = 1.0
+						} else if strings.Contains(strings.ToLower(s.Name), ql) {
+							score = 0.92
+						}
+						addHit(codeHit{
+							Owner:     rp.OwnerName,
+							Repo:      rp.Name,
+							Ref:       ref,
+							File:      s.File,
+							Kind:      s.Kind,
+							Name:      s.Name,
+							Signature: s.Signature,
+							StartLine: s.StartLine,
+							Score:     score,
+						})
+					}
+				}
+			}(repo)
+		}
+
+		// Semantic + hybrid search across public repos.
 		for _, repo := range searchRepos {
 			wg.Add(1)
 			go func(rp models.Repository) {
@@ -120,9 +176,8 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 				if err != nil || len(hits) == 0 {
 					return
 				}
-				mu.Lock()
 				for _, h := range hits {
-					matchedCode = append(matchedCode, codeHit{
+					addHit(codeHit{
 						Owner:     rp.OwnerName,
 						Repo:      rp.Name,
 						Ref:       ref,
@@ -135,7 +190,6 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 						Score:     h.Score,
 					})
 				}
-				mu.Unlock()
 			}(repo)
 		}
 		wg.Wait()

@@ -40,6 +40,10 @@ const testBespokeDSLGrammar = `{
 }`
 
 func setupGoSXTestServer(t *testing.T) (*api.Server, database.DB, *service.RepoService) {
+	return setupGoSXTestServerWithOpts(t, false)
+}
+
+func setupGoSXTestServerWithOpts(t *testing.T, hostedMode bool) (*api.Server, database.DB, *service.RepoService) {
 	t.Helper()
 	tmpDir := t.TempDir()
 	db, err := database.OpenSQLite(filepath.Join(tmpDir, "orchard.db"))
@@ -53,12 +57,13 @@ func setupGoSXTestServer(t *testing.T) (*api.Server, database.DB, *service.RepoS
 	authSvc := auth.NewService("test-secret-0123456789abcdef", 3600*1e9)
 	repoSvc := service.NewRepoService(db, filepath.Join(tmpDir, "repos"))
 	srv := api.NewServerWithOptions(db, authSvc, repoSvc, api.ServerOptions{
-		BaseURL: "http://127.0.0.1:3120",
+		BaseURL:    "http://127.0.0.1:3120",
+		HostedMode: hostedMode,
 	})
 	return srv, db, repoSvc
 }
 
-func TestGoSXRoutes_PublicAndStaticAndAPIFallback(t *testing.T) {
+func TestGoSXRoutes_SelfHostedModeDefault(t *testing.T) {
 	srv, _, _ := setupGoSXTestServer(t)
 
 	cases := []struct {
@@ -69,14 +74,17 @@ func TestGoSXRoutes_PublicAndStaticAndAPIFallback(t *testing.T) {
 		{"/", http.StatusOK, "Code hosting that"},
 		{"/", http.StatusOK, "orchard-hero-ambient"},
 		{"/", http.StatusOK, `property="og:title"`},
+		{"/", http.StatusOK, `data-hosted-mode="false"`},
+		{"/", http.StatusOK, "All Features Unlocked"},
+		{"/", http.StatusOK, "http://127.0.0.1:3120/git/you/repo.git"},
 		{"/", http.StatusOK, "/_orchard/orchard.css?v="},
-		{"/pricing", http.StatusOK, "Orchard Pro"},
-		{"/pricing", http.StatusOK, "Self-hosted mode active"},
+		{"/pricing", http.StatusNotFound, "404 — Not Found"},
 		{"/explore", http.StatusOK, "Explore Repositories"},
 		{"/search?q=orchard", http.StatusOK, "Global Search"},
 		{"/search?q=orchard", http.StatusOK, "Code &amp; Symbols"},
 		{"/docs", http.StatusOK, "Orchard Documentation"},
-		{"/docs/self-host", http.StatusOK, "Self-Hosting Orchard"},
+		{"/docs/self-host", http.StatusOK, "Server Configuration"},
+		{"/docs/cli", http.StatusOK, "http://127.0.0.1:3120/git/owner/repo.git"},
 		{"/docs/governance", http.StatusOK, ".graftowners"},
 		{"/docs/migrate", http.StatusOK, "Push Mirrors"},
 		{"/docs/languages", http.StatusOK, "Live Bespoke Grammar Playground"},
@@ -105,13 +113,55 @@ func TestGoSXRoutes_PublicAndStaticAndAPIFallback(t *testing.T) {
 		}
 	}
 
+	// Self-hosted home page must NOT contain pricing links, paid plan copy, or hardcoded hosted URLs.
+	homeRec := httptest.NewRecorder()
+	srv.ServeHTTP(homeRec, httptest.NewRequest(http.MethodGet, "/", nil))
+	homeHTML := homeRec.Body.String()
+	for _, forbidden := range []string{`href="/pricing"`, "Start Hosting Free", "Self-host in 60s", "orchard.m31labs.dev"} {
+		if strings.Contains(homeHTML, forbidden) {
+			t.Errorf("self-hosted GET /: should not contain hosted/paid string %q", forbidden)
+		}
+	}
+}
+
+func TestGoSXRoutes_HostedModePricingAndCopy(t *testing.T) {
+	srv, _, _ := setupGoSXTestServerWithOpts(t, true)
+
+	cases := []struct {
+		path     string
+		wantCode int
+		contains string
+	}{
+		{"/", http.StatusOK, `data-hosted-mode="true"`},
+		{"/", http.StatusOK, "Start Hosting Free"},
+		{"/", http.StatusOK, `href="/pricing"`},
+		{"/pricing", http.StatusOK, "Orchard Pro"},
+		{"/pricing", http.StatusOK, "Orchard Team"},
+		{"/pricing", http.StatusOK, "Hosted Early Access"},
+		{"/signup?plan=pro", http.StatusOK, "Selected plan: Orchard Pro"},
+		{"/docs/self-host", http.StatusOK, "Self-Hosting Orchard"},
+	}
+
+	for _, tc := range cases {
+		rec := httptest.NewRecorder()
+		req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+		srv.ServeHTTP(rec, req)
+		if rec.Code != tc.wantCode {
+			t.Errorf("hosted GET %s: status=%d want=%d", tc.path, rec.Code, tc.wantCode)
+			continue
+		}
+		if !strings.Contains(rec.Body.String(), tc.contains) {
+			t.Errorf("hosted GET %s: response missing %q", tc.path, tc.contains)
+		}
+	}
+
 	// Verify /pricing has zero internal protocol/library jargon.
 	pricingRec := httptest.NewRecorder()
 	srv.ServeHTTP(pricingRec, httptest.NewRequest(http.MethodGet, "/pricing", nil))
 	pricingHTML := pricingRec.Body.String()
 	for _, forbidden := range []string{"TurboQuant", ".gtqv", "GoSX Scene3D", "Live from server config"} {
 		if strings.Contains(pricingHTML, forbidden) {
-			t.Errorf("GET /pricing: should not contain internal jargon %q", forbidden)
+			t.Errorf("hosted GET /pricing: should not contain internal jargon %q", forbidden)
 		}
 	}
 }

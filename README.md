@@ -52,7 +52,7 @@ Copy [`orchard.example.yaml`](orchard.example.yaml) to `orchard.yaml` and run:
 ./orchard serve --config orchard.yaml
 ```
 
-All features are unlocked in self-hosted mode by default — no license server, no telemetry, no per-agent seat tax.
+All features are unlocked in **self-hosted mode** by default (`ORCHARD_MODE=self-hosted`) — no pricing pages, no plan/quota UI, no license server, no telemetry, and no per-agent seat tax. (Managed cloud deployments opt into paid plans and hosted copy with `ORCHARD_MODE=hosted` / `ORCHARD_HOSTED_MODE=true`.)
 
 ---
 

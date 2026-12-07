@@ -57,6 +57,7 @@ type Server struct {
 	enablePprof              bool
 	corsAllowedOrigins       []string
 	launchPolicy             launchPolicyEvaluator
+	hostedMode               bool
 	requireVerifiedEmail     bool
 	requirePasskeyEnrollment bool
 	enableOrganizations      bool
@@ -93,6 +94,7 @@ type ServerOptions struct {
 	EnableTenantContext      bool
 	TenantHeader             string
 	DefaultTenantID          string
+	HostedMode               bool
 	RestrictToPublic         bool
 	MaxPublicRepos           int
 	RequirePrivatePlan       bool
@@ -141,7 +143,11 @@ func NewServerWithOptions(db database.DB, authSvc *auth.Service, repoSvc *servic
 	emailSvc := email.New(strings.TrimSpace(opts.ResendAPIKey), strings.TrimSpace(opts.EmailFromAddress))
 	baseURL := strings.TrimSpace(opts.BaseURL)
 	if baseURL == "" {
-		baseURL = "https://orchard.m31labs.dev"
+		if opts.HostedMode {
+			baseURL = "https://orchard.m31labs.dev"
+		} else {
+			baseURL = "http://localhost:3000"
+		}
 	}
 	if !opts.EnableAsyncIndexing {
 		slog.Warn("sync indexing is deprecated and will be removed; set ORCHARD_ENABLE_ASYNC_INDEXING=true")
@@ -185,6 +191,7 @@ func NewServerWithOptions(db database.DB, authSvc *auth.Service, repoSvc *servic
 		enablePprof:              opts.EnablePprof,
 		corsAllowedOrigins:       append([]string(nil), opts.CORSAllowedOrigins...),
 		launchPolicy:             launchPolicy,
+		hostedMode:               opts.HostedMode,
 		requireVerifiedEmail:     opts.RequireVerifiedEmail,
 		requirePasskeyEnrollment: opts.RequirePasskeyEnrollment,
 		enableOrganizations:      opts.EnableOrganizations,

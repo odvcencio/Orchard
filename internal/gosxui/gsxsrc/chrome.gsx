@@ -80,3 +80,23 @@ component FooterChrome(props: FooterChromeProps) {
 		</div>
 	</footer>
 }
+
+component SelfHostedFooterChrome(props: FooterChromeProps) {
+	return <footer class="site-footer">
+		<div class="container footer-inner">
+			<div class="footer-brand">
+				<span class="brand-mark-dot" />
+				<span class="footer-brand-name">Orchard</span>
+				<span class="footer-meta">{props.Version}</span>
+			</div>
+			<nav class="footer-links" aria-label="Footer navigation">
+				<a href="/explore">Explore</a>
+				<a href="/docs">Docs</a>
+				<a href="/docs/migrate">Migrate from Git</a>
+				<a href="/docs/languages">Grammars</a>
+				<a href="/docs/mcp">MCP & Agents</a>
+				<a href="https://github.com/odvcencio/Orchard" target="_blank" rel="noopener noreferrer">Source</a>
+			</nav>
+		</div>
+	</footer>
+}

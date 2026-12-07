@@ -30,6 +30,7 @@ func (s *Server) buildGoSXUIHandler() http.Handler {
 		WebhookSvc:          s.webhookSvc,
 		PushMirrorSvc:       s.pushMirrorSvc,
 		BaseURL:             s.baseURL,
+		HostedMode:          s.hostedMode,
 		EnableOrganizations: s.enableOrganizations,
 		PQCFingerprint: func() string {
 			if s.webhookSvc == nil {

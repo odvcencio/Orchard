@@ -132,6 +132,10 @@ func cmdServe(args []string) {
 	authSvc := auth.NewService(cfg.Auth.JWTSecret, dur)
 	repoSvc := service.NewRepoService(db, cfg.Storage.Path)
 	configuredBaseURL := strings.TrimSpace(os.Getenv("ORCHARD_BASE_URL"))
+	defaultBaseURL := fmt.Sprintf("http://localhost:%d", cfg.Server.Port)
+	if cfg.Launch.HostedMode {
+		defaultBaseURL = "https://orchard.m31labs.dev"
+	}
 	serverOpts := api.ServerOptions{
 		EnableAsyncIndexing:      envBoolDefault("ORCHARD_ENABLE_ASYNC_INDEXING", true),
 		IndexWorkerCount:         envInt("ORCHARD_INDEX_WORKER_COUNT", 2),
@@ -144,6 +148,7 @@ func cmdServe(args []string) {
 		EnableTenantContext:      cfg.Tenancy.Enabled,
 		TenantHeader:             cfg.Tenancy.Header,
 		DefaultTenantID:          cfg.Tenancy.DefaultTenantID,
+		HostedMode:               cfg.Launch.HostedMode,
 		RestrictToPublic:         cfg.Launch.RestrictToPublicRepos,
 		MaxPublicRepos:           cfg.Launch.MaxPublicReposPerUser,
 		RequirePrivatePlan:       cfg.Launch.RequirePrivateRepoPlan,
@@ -158,7 +163,7 @@ func cmdServe(args []string) {
 		PolarProductIDs:          parseCSVEnv("ORCHARD_POLAR_PRIVATE_REPO_PRODUCT_IDS"),
 		ResendAPIKey:             os.Getenv("RESEND_API_KEY"),
 		EmailFromAddress:         os.Getenv("ORCHARD_EMAIL_FROM"),
-		BaseURL:                  envStringDefault("ORCHARD_BASE_URL", "https://orchard.m31labs.dev"),
+		BaseURL:                  envStringDefault("ORCHARD_BASE_URL", defaultBaseURL),
 		GitSSHEnabled:            cfg.Server.SSHPort > 0,
 		GitSSHAdvertisedHost:     gitSSHAdvertisedHost(cfg, configuredBaseURL),
 		GitSSHAdvertisedPort:     gitSSHAdvertisedPort(cfg),

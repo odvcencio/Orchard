@@ -65,7 +65,11 @@ func (u *UI) renderPage(ctx *server.Context, opts pageOpts, body gosx.Node) gosx
 	}
 	desc := opts.Description
 	if desc == "" {
-		desc = "Git-compatible structural code hosting: entity-level diffs and merges, PR impact analysis, semantic and AST search, automatic GitHub mirroring, and live MCP agent coordination in one static Go binary."
+		if u.deps.HostedMode {
+			desc = "Git-compatible structural code hosting: entity-level diffs and merges, PR impact analysis, semantic and AST search, automatic GitHub mirroring, and live MCP agent coordination in one static Go binary."
+		} else {
+			desc = "Self-hosted structural code hosting: entity-level diffs and merges, PR impact analysis, semantic and AST search, automatic GitHub mirroring, and live MCP agent coordination."
+		}
 	}
 
 	user := opts.User
@@ -101,10 +105,17 @@ func (u *UI) renderPage(ctx *server.Context, opts pageOpts, body gosx.Node) gosx
 		)
 	}
 
+	hostedAttr := "false"
+	footerVersion := "Self-hosted structural code hosting"
+	if u.deps.HostedMode {
+		hostedAttr = "true"
+		footerVersion = "Open-source structural code hosting"
+	}
+
 	return gosx.Fragment(
 		u.renderTopbar(opts.ActiveNav, user, unreadCount),
-		gosx.El("main", gosx.Attrs(gosx.Attr("class", "page-main")), body),
-		gsxFooterChrome("Open-source structural code hosting"),
+		gosx.El("main", gosx.Attrs(gosx.Attr("class", "page-main"), gosx.Attr("data-hosted-mode", hostedAttr)), body),
+		gsxFooterChrome(footerVersion, u.deps.HostedMode),
 		renderCommandPaletteModal(),
 		renderShortcutsModal(),
 		gosx.El("div", gosx.Attrs(gosx.Attr("id", "orchard-toast-stack"), gosx.Attr("class", "toast-stack"), gosx.Attr("aria-live", "polite"))),
@@ -169,7 +180,12 @@ func (u *UI) renderTopbar(activeNav string, user *models.User, unread int) gosx.
 						navLink("/search", "Search", "search"),
 						navLink("/docs", "Docs", "docs"),
 						navLink("/docs/languages", "Grammars", "grammars"),
-						navLink("/pricing", "Pricing", "pricing"),
+						func() gosx.Node {
+							if u.deps.HostedMode {
+								return navLink("/pricing", "Pricing", "pricing")
+							}
+							return gosx.Text("")
+						}(),
 					),
 				),
 				gosx.El("div", gosx.Attrs(gosx.Attr("class", "topbar-actions")),
@@ -195,7 +211,12 @@ func (u *UI) renderTopbar(activeNav string, user *models.User, unread int) gosx.
 					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/search"), gosx.Attr("class", "mobile-drawer-link")), gosx.Text("Global Search")),
 					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs"), gosx.Attr("class", "mobile-drawer-link")), gosx.Text("Documentation")),
 					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/languages"), gosx.Attr("class", "mobile-drawer-link")), gosx.Text("Grammar Playground")),
-					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/pricing"), gosx.Attr("class", "mobile-drawer-link")), gosx.Text("Pricing")),
+					func() gosx.Node {
+						if u.deps.HostedMode {
+							return gosx.El("a", gosx.Attrs(gosx.Attr("href", "/pricing"), gosx.Attr("class", "mobile-drawer-link")), gosx.Text("Pricing"))
+						}
+						return gosx.Text("")
+					}(),
 				),
 				gosx.El("div", gosx.Attrs(gosx.Attr("class", "mobile-drawer-sep"))),
 				mobileAuthControls,

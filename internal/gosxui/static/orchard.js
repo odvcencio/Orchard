@@ -121,6 +121,7 @@
           { title: slug + ' · Settings & PQC', sub: 'g s', href: repoBase + '/settings' }
         );
       }
+      var isHosted = !!document.querySelector('[data-hosted-mode="true"]');
       items.push(
         { title: 'Global Search', sub: '/search', href: '/search' },
         { title: 'Explore Repositories', sub: '/explore', href: '/explore' },
@@ -128,10 +129,14 @@
         { title: 'New Repository', sub: '/new', href: '/new' },
         { title: 'Bespoke Grammar Playground', sub: '/docs/languages', href: '/docs/languages' },
         { title: 'PQC Security & Signing Keys', sub: '/settings#pqc', href: '/settings#pqc' },
-        { title: 'MCP & Agent Coordination Docs', sub: '/docs/mcp', href: '/docs/mcp' },
-        { title: 'Pricing & Self-Host Transparency', sub: '/pricing', href: '/pricing' },
+        { title: 'MCP & Agent Coordination Docs', sub: '/docs/mcp', href: '/docs/mcp' }
+      );
+      if (isHosted) {
+        items.push({ title: 'Pricing & Plans', sub: '/pricing', href: '/pricing' });
+      }
+      items.push(
         { title: 'Documentation', sub: '/docs', href: '/docs' },
-        { title: 'Account Settings & Quotas', sub: '/settings', href: '/settings' },
+        { title: isHosted ? 'Account Settings & Quotas' : 'Account & Security Settings', sub: '/settings', href: '/settings' },
         { title: 'Toggle Light / Dark Theme', sub: 'theme', action: 'theme' },
         { title: 'Keyboard Shortcuts', sub: '?', action: 'shortcuts' }
       );

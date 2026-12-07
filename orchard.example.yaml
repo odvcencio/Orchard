@@ -58,6 +58,9 @@ tenancy:
   default_tenant_id: ""
 
 launch:
+  # Default is false (true self-hosted mode: no pricing page, no plan/quota UI, all features unlocked).
+  # Set hosted_mode: true (or ORCHARD_MODE=hosted) only for hosted SaaS deployments.
+  hosted_mode: false
   # Self-hosted instances allow unlimited public and private repos by default (0 = unlimited).
   restrict_to_public_repos: false
   max_public_repos_per_user: 0

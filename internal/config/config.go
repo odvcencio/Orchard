@@ -62,6 +62,7 @@ type TenancyConfig struct {
 }
 
 type LaunchConfig struct {
+	HostedMode              bool     `yaml:"hosted_mode"`
 	RestrictToPublicRepos   bool     `yaml:"restrict_to_public_repos"`
 	MaxPublicReposPerUser   int      `yaml:"max_public_repos_per_user"`
 	RequirePrivateRepoPlan  bool     `yaml:"require_private_repo_plan"`
@@ -158,6 +159,7 @@ func Default() *Config {
 			Header:  "X-Orchard-Tenant-ID",
 		},
 		Launch: LaunchConfig{
+			HostedMode:             false,
 			RestrictToPublicRepos:  false,
 			MaxPublicReposPerUser:  0,
 			RequirePrivateRepoPlan: false,
@@ -273,6 +275,19 @@ func applyEnv(cfg *Config) {
 	}
 	if v := os.Getenv("ORCHARD_DEFAULT_TENANT_ID"); v != "" {
 		cfg.Tenancy.DefaultTenantID = strings.TrimSpace(v)
+	}
+	if v := strings.TrimSpace(os.Getenv("ORCHARD_MODE")); v != "" {
+		switch strings.ToLower(v) {
+		case "hosted", "cloud":
+			cfg.Launch.HostedMode = true
+		case "self-hosted", "selfhosted", "self_hosted", "local":
+			cfg.Launch.HostedMode = false
+		}
+	}
+	if v := os.Getenv("ORCHARD_HOSTED_MODE"); v != "" {
+		if enabled, err := strconv.ParseBool(strings.TrimSpace(v)); err == nil {
+			cfg.Launch.HostedMode = enabled
+		}
 	}
 	if v := os.Getenv("ORCHARD_RESTRICT_TO_PUBLIC_REPOS"); v != "" {
 		if enabled, err := strconv.ParseBool(v); err == nil {

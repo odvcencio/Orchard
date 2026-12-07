@@ -78,6 +78,7 @@ type Deps struct {
 	WebhookSvc          *service.WebhookService
 	PushMirrorSvc       *service.PushMirrorService
 	BaseURL             string
+	HostedMode          bool
 	EnableOrganizations bool
 	PQCFingerprint      func() string
 	PQCPublicKey        func() string

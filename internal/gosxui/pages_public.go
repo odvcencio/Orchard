@@ -2,6 +2,7 @@ package gosxui
 
 import (
 	"fmt"
+	"net/http"
 	"net/url"
 	"sort"
 	"strings"
@@ -57,6 +58,23 @@ rule max_blast_radius => 12
 rule allow_fast_merge => "verified"
 `
 
+func (u *UI) publicOrigin(r *http.Request) string {
+	if base := strings.TrimRight(strings.TrimSpace(u.deps.BaseURL), "/"); base != "" {
+		return base
+	}
+	if r != nil && strings.TrimSpace(r.Host) != "" {
+		scheme := "http"
+		if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+			scheme = "https"
+		}
+		return scheme + "://" + strings.TrimSpace(r.Host)
+	}
+	if u.deps.HostedMode {
+		return "https://orchard.m31labs.dev"
+	}
+	return "http://localhost:3000"
+}
+
 func (u *UI) pageHome(ctx *server.Context) gosx.Node {
 	builtinCount := len(grammars.AllLanguages())
 	dynamicCount := 0
@@ -89,16 +107,63 @@ func (u *UI) pageHome(ctx *server.Context) gosx.Node {
 		sampleHighlighted = sampleGo
 	}
 
-	quickStartGit := "git remote add orchard https://orchard.m31labs.dev/git/you/repo.git\ngit push orchard main --tags"
-	quickStartSnippet := "# 1. Push any Git repo (mirror to GitHub in Settings)\n" +
-		quickStartGit + "\n\n" +
-		"# 2. Connect coding agents over MCP\n" +
-		"graft push origin main --with-index\n" +
-		"graft mcp serve --watch \\\n" +
-		"  --relay-url https://orchard.m31labs.dev/graft/you/repo\n\n" +
-		"# 3. Or self-host the single binary in 60s\n" +
-		"ORCHARD_JWT_SECRET=$(openssl rand -hex 32) \\\n" +
-		"  orchard serve"
+	origin := u.publicOrigin(ctx.Request)
+	signedIn := u.currentUser(ctx.Request) != nil
+	quickStartGit := fmt.Sprintf("git remote add orchard %s/git/you/repo.git\ngit push orchard main --tags", origin)
+	var quickStartSnippet string
+	if u.deps.HostedMode {
+		quickStartSnippet = "# 1. Push any Git repo (mirror to GitHub in Settings)\n" +
+			quickStartGit + "\n\n" +
+			"# 2. Connect coding agents over MCP\n" +
+			"graft push origin main --with-index\n" +
+			"graft mcp serve --watch \\\n" +
+			fmt.Sprintf("  --relay-url %s/graft/you/repo\n\n", origin) +
+			"# 3. Or self-host the single binary in 60s\n" +
+			"ORCHARD_JWT_SECRET=$(openssl rand -hex 32) \\\n" +
+			"  orchard serve"
+	} else {
+		quickStartSnippet = "# 1. Push any Git repo (mirror to GitHub in Settings)\n" +
+			quickStartGit + "\n\n" +
+			"# 2. Or push with Graft + structural search index\n" +
+			fmt.Sprintf("graft remote add origin %s/graft/you/repo\n", origin) +
+			"graft push origin main --with-index\n\n" +
+			"# 3. Connect Claude, Codex, or Cursor over MCP\n" +
+			"graft mcp serve --watch \\\n" +
+			fmt.Sprintf("  --relay-url %s/graft/you/repo", origin)
+	}
+
+	heroPillLabel := "Self-Hosted · Structural Code Host · Git + Graft"
+	primaryCTALabel, primaryCTAHref := "Create Account", "/signup"
+	secondaryCTALabel, secondaryCTAHref := "Explore Repositories", "/explore"
+	subLink1Label, subLink1Href := "Documentation ->", "/docs"
+	tile4Label, tile4Value, tile4Hint := "Self-Hosted Instance", "All Features Unlocked", "Unlimited private repos, semantic search, and MCP"
+	ctaBadge := "Git + Graft + MCP"
+	ctaTitle := "Push your first repository in 60 seconds"
+	ctaBody := "Push with standard Git or Graft directly to this instance, mirror automatically to GitHub, and connect Claude, Codex, or Cursor over MCP."
+	ctaButtons := gosx.El("div", gosx.Attrs(gosx.Attr("class", "row")),
+		gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/migrate"), gosx.Attr("class", "btn btn-primary")), gosx.Text("Git & GitHub Mirrors")),
+		gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/mcp"), gosx.Attr("class", "btn")), gosx.Text("MCP & Agents")),
+		gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/cli"), gosx.Attr("class", "btn btn-ghost")), gosx.Text("CLI Reference")),
+	)
+	if !u.deps.HostedMode && signedIn {
+		primaryCTALabel, primaryCTAHref = "Open Dashboard", "/dashboard"
+		secondaryCTALabel, secondaryCTAHref = "New Repository", "/new"
+	}
+	if u.deps.HostedMode {
+		heroPillLabel = "Git-Compatible · Structural Code Host · Single Go Binary"
+		primaryCTALabel, primaryCTAHref = "Start Hosting Free", "/signup"
+		secondaryCTALabel, secondaryCTAHref = "Explore Live Repos", "/explore"
+		subLink1Label, subLink1Href = "Self-host in 60s ->", "/docs/self-host"
+		tile4Label, tile4Value, tile4Hint = "Self-Host Ready", "1 Static Binary", "SQLite or Postgres — zero Node.js or external search DB"
+		ctaBadge = "Open Source · Git + Graft + MCP"
+		ctaTitle = "Start in 60 seconds — hosted or self-hosted"
+		ctaBody = "Push with plain Git today, mirror automatically to GitHub, connect Claude, Codex, or Cursor over MCP, or run the entire open-source server as a single static Go binary."
+		ctaButtons = gosx.El("div", gosx.Attrs(gosx.Attr("class", "row")),
+			gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/self-host"), gosx.Attr("class", "btn btn-primary")), gosx.Text("Self-Host Guide")),
+			gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/migrate"), gosx.Attr("class", "btn")), gosx.Text("Git & GitHub Mirrors")),
+			gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/mcp"), gosx.Attr("class", "btn btn-ghost")), gosx.Text("MCP Guide")),
+		)
+	}
 
 	body := gosx.Fragment(
 		// ── Hero Section ───────────────────────────────────────────────────
@@ -112,7 +177,7 @@ func (u *UI) pageHome(ctx *server.Context) gosx.Node {
 			gosx.El("div", gosx.Attrs(gosx.Attr("class", "hero-bg-grid"), gosx.Attr("aria-hidden", "true"))),
 			gosx.El("div", gosx.Attrs(gosx.Attr("class", "hero-bg-glow"), gosx.Attr("aria-hidden", "true"))),
 			gosx.El("div", gosx.Attrs(gosx.Attr("class", "container hero-inner")),
-				gsxHeroPill("Git-Compatible · Structural Code Host · Single Go Binary"),
+				gsxHeroPill(heroPillLabel),
 				gosx.El("h1", gosx.Attrs(gosx.Attr("class", "hero-h1")),
 					gosx.Text("Code hosting that "),
 					gosx.El("span", gosx.Attrs(gosx.Attr("class", "hero-gradient")), gosx.Text("understands")),
@@ -122,18 +187,18 @@ func (u *UI) pageHome(ctx *server.Context) gosx.Node {
 					gosx.Text("Review breaking signatures instead of noisy line hunks, merge functions without false conflicts, and give coding agents exact call-graph context — using standard Git or Graft, with automatic GitHub mirroring."),
 				),
 				gosx.El("div", gosx.Attrs(gosx.Attr("class", "hero-cta-row")),
-					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/signup"), gosx.Attr("class", "btn btn-primary btn-lg")), gosx.Text("Start Hosting Free")),
-					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/explore"), gosx.Attr("class", "btn btn-lg")), gosx.Text("Explore Live Repos")),
+					gosx.El("a", gosx.Attrs(gosx.Attr("href", primaryCTAHref), gosx.Attr("class", "btn btn-primary btn-lg")), gosx.Text(primaryCTALabel)),
+					gosx.El("a", gosx.Attrs(gosx.Attr("href", secondaryCTAHref), gosx.Attr("class", "btn btn-lg")), gosx.Text(secondaryCTALabel)),
 				),
 				gosx.El("div", gosx.Attrs(gosx.Attr("class", "row"), gosx.Attr("style", "justify-content:center;gap:1.25rem;margin-top:0.85rem;font-size:0.84rem;color:var(--muted-fg)")),
-					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/self-host"), gosx.Attr("style", "color:var(--muted-fg);font-weight:500")), gosx.Text("Self-host in 60s ->")),
+					gosx.El("a", gosx.Attrs(gosx.Attr("href", subLink1Href), gosx.Attr("style", "color:var(--muted-fg);font-weight:500")), gosx.Text(subLink1Label)),
 					gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/languages"), gosx.Attr("style", "color:var(--muted-fg);font-weight:500")), gosx.Text("Try the Grammar Playground ->")),
 				),
 				gosx.El("div", gosx.Attrs(gosx.Attr("class", "metrics-strip")),
 					gsxMetricTile("Languages", fmt.Sprintf("%d+ Built-in", builtinCount), grammarHint),
 					gsxMetricTile("Zero Lock-In", "Git + Graft", "Plain git push + automatic GitHub push mirrors"),
 					gsxMetricTile("Structural Engine", "Entity-Level", "AST diffs, 3-way merges, Semver & GRAFTOWNERS"),
-					gsxMetricTile("Self-Host Ready", "1 Static Binary", "SQLite or Postgres — zero Node.js or external search DB"),
+					gsxMetricTile(tile4Label, tile4Value, tile4Hint),
 				),
 			),
 		),
@@ -230,14 +295,10 @@ func (u *UI) pageHome(ctx *server.Context) gosx.Node {
 				gosx.El("div", gosx.Attrs(gosx.Attr("class", "card card-padded"), gosx.Attr("style", "padding:2rem")),
 					gosx.El("div", gosx.Attrs(gosx.Attr("class", "grid-2"), gosx.Attr("style", "align-items:center")),
 						gosx.El("div",
-							gosx.El("span", gosx.Attrs(gosx.Attr("class", "badge badge-bespoke")), gosx.Text("Open Source · Git + Graft + MCP")),
-							gosx.El("h2", gosx.Attrs(gosx.Attr("style", "margin:0.75rem 0 0.5rem")), gosx.Text("Start in 60 seconds — hosted or self-hosted")),
-							gosx.El("p", gosx.Attrs(gosx.Attr("style", "color:var(--muted-fg);margin:0 0 1.25rem")), gosx.Text("Push with plain Git today, mirror automatically to GitHub, connect Claude, Codex, or Cursor over MCP, or run the entire open-source server as a single static Go binary.")),
-							gosx.El("div", gosx.Attrs(gosx.Attr("class", "row")),
-								gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/self-host"), gosx.Attr("class", "btn btn-primary")), gosx.Text("Self-Host Guide")),
-								gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/migrate"), gosx.Attr("class", "btn")), gosx.Text("Git & GitHub Mirrors")),
-								gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/mcp"), gosx.Attr("class", "btn btn-ghost")), gosx.Text("MCP Guide")),
-							),
+							gosx.El("span", gosx.Attrs(gosx.Attr("class", "badge badge-bespoke")), gosx.Text(ctaBadge)),
+							gosx.El("h2", gosx.Attrs(gosx.Attr("style", "margin:0.75rem 0 0.5rem")), gosx.Text(ctaTitle)),
+							gosx.El("p", gosx.Attrs(gosx.Attr("style", "color:var(--muted-fg);margin:0 0 1.25rem")), gosx.Text(ctaBody)),
+							ctaButtons,
 						),
 						gosx.El("div", gosx.Attrs(gosx.Attr("class", "code-frame"), gosx.Attr("style", "min-width:0")),
 							gosx.El("div", gosx.Attrs(gosx.Attr("class", "code-toolbar"), gosx.Attr("style", "position:static")),
@@ -273,6 +334,9 @@ func diffDemoLine(kind, sign, text string) gosx.Node {
 // ── /pricing ─────────────────────────────────────────────────────────────────
 
 func (u *UI) pagePricing(ctx *server.Context) gosx.Node {
+	if !u.deps.HostedMode {
+		return u.renderNotFound(ctx, "Pricing is not enabled on self-hosted Orchard instances.")
+	}
 	snap := defaultBillingPlansSnapshot()
 	if u.deps.BillingPlans != nil {
 		snap = u.deps.BillingPlans()
@@ -328,16 +392,9 @@ func (u *UI) pagePricing(ctx *server.Context) gosx.Node {
 		))
 	}
 
-	host := ""
-	if ctx != nil && ctx.Request != nil {
-		host = strings.ToLower(ctx.Request.Host)
-	}
-	isHostedInstance := strings.Contains(host, "m31labs.dev")
-	enforcementMsg := "Self-hosted mode active: every Orchard capability runs unlocked on your own infrastructure."
+	enforcementMsg := "Hosted Early Access: semantic search, AST grep, context packing, PR intelligence, and multi-agent coordination are unlocked during preview."
 	if snap.EnforceProEntitlements {
 		enforcementMsg = fmt.Sprintf("Hosted plan limits active: Free tier includes %d semantic searches/day and %d context packs/day.", snap.FreeSemanticDailyLimit, snap.FreeContextDailyLimit)
-	} else if isHostedInstance {
-		enforcementMsg = "Hosted Early Access: semantic search, AST grep, context packing, PR intelligence, and multi-agent coordination are unlocked during preview."
 	}
 
 	body := gosx.El("div", gosx.Attrs(gosx.Attr("class", "container section")),
@@ -522,9 +579,13 @@ func (u *UI) pageDocs(ctx *server.Context, section string) gosx.Node {
 		return u.pageLanguagesAndPlayground(ctx)
 	}
 
+	selfHostNavLabel := "Server Configuration"
+	if u.deps.HostedMode {
+		selfHostNavLabel = "Self-Hosting"
+	}
 	nav := []struct{ id, href, label string }{
 		{"index", "/docs", "Overview"},
-		{"self-host", "/docs/self-host", "Self-Hosting"},
+		{"self-host", "/docs/self-host", selfHostNavLabel},
 		{"concepts", "/docs/concepts", "Structural Concepts"},
 		{"governance", "/docs/governance", "Governance & Security"},
 		{"cli", "/docs/cli", "CLI & Sync"},
@@ -546,7 +607,7 @@ func (u *UI) pageDocs(ctx *server.Context, section string) gosx.Node {
 		))
 	}
 
-	docTitle, docMD := docMarkdownForSection(section)
+	docTitle, docMD := docMarkdownForSection(section, u.publicOrigin(ctx.Request), u.deps.HostedMode)
 	content := u.renderMarkdownHTML(ctx.Request.Context(), "", "", "", docMD)
 
 	body := gosx.El("div", gosx.Attrs(gosx.Attr("class", "container"), gosx.Attr("style", "padding-top:1.75rem")),
@@ -702,16 +763,25 @@ func (u *UI) pageLanguagesAndPlayground(ctx *server.Context) gosx.Node {
 	return u.renderPage(ctx, pageOpts{Title: "Bespoke Grammars & Languages", ActiveNav: "grammars"}, body)
 }
 
-func docMarkdownForSection(section string) (string, string) {
+func docMarkdownForSection(section, origin string, hostedMode bool) (string, string) {
+	if origin == "" {
+		origin = "http://localhost:3000"
+	}
 	switch section {
 	case "self-host":
-		return "Self-Hosting Guide", `# Self-Hosting Orchard
+		title := "Server Configuration"
+		heading := "# Server Configuration & Self-Hosting"
+		if hostedMode {
+			title = "Self-Hosting Guide"
+			heading = "# Self-Hosting Orchard"
+		}
+		return title, heading + `
 
-Orchard compiles to a **single static Go binary** (` + "`orchard`" + `) with zero Node.js runtime, zero separate frontend server, and zero external search daemon. Everything — the GoSX web UI, Git Smart HTTP, Graft protocol, optional SSH server, semantic search, AST grep, call graphs, and MCP server — runs in one process.
+Orchard compiles to a **single static Go binary** (` + "`orchard`" + `) with zero Node.js runtime, zero separate frontend server, and zero external search daemon. Everything — the web UI, Git Smart HTTP, Graft protocol, optional SSH server, semantic search, AST grep, call graphs, and MCP server — runs in one process.
 
 ## 1. Run Locally in 60 Seconds (SQLite)
 
-No database server required. Orchard auto-migrates SQLite on startup:
+No database server required. Orchard auto-migrates SQLite on startup and runs in **self-hosted mode by default** (no billing pages, no quota limits, all features unlocked):
 
 ` + "```bash\ngit clone https://github.com/odvcencio/Orchard.git\ncd Orchard\ngo build -o orchard ./cmd/orchard\n\nORCHARD_JWT_SECRET=\"$(openssl rand -hex 32)\" \\\nORCHARD_BASE_URL=\"http://localhost:3000\" \\\n./orchard serve\n```" + `
 
@@ -741,6 +811,7 @@ Environment variables always override values from ` + "`orchard.yaml`" + `:
 | ` + "`ORCHARD_SSH_PORT`" + ` | *(disabled)* | Set to e.g. ` + "`2222`" + ` to enable Git/Graft over SSH |
 | ` + "`ORCHARD_SSH_HOST_KEY_PATH`" + ` | *(required if SSH on)* | Path to PEM SSH host key (auto-generated if missing) |
 | ` + "`ORCHARD_TRUSTED_PROXIES`" + ` | *(empty)* | Comma-separated proxy CIDRs (e.g. ` + "`10.0.0.0/8,127.0.0.1/32`" + `) behind reverse proxies |
+| ` + "`ORCHARD_MODE`" + ` | ` + "`self-hosted`" + ` | ` + "`self-hosted`" + ` (default, all features unlocked, no billing UI) or ` + "`hosted`" + ` |
 
 ## 4. Authentication: OAuth, OIDC, Passkeys & Magic Links
 
@@ -752,9 +823,9 @@ Orchard uses passwordless authentication by default. Configure any combination o
 - **Generic OIDC / Enterprise SSO**: ` + "`ORCHARD_OAUTH_OIDC_ISSUER`" + `, ` + "`ORCHARD_OAUTH_OIDC_CLIENT_ID`" + `, ` + "`ORCHARD_OAUTH_OIDC_CLIENT_SECRET`" + ` (auto-discovers ` + "`/.well-known/openid-configuration`" + `; optional ` + "`ORCHARD_OAUTH_OIDC_NAME`" + `)
 - **Passkeys (WebAuthn)**: Set ` + "`ORCHARD_WEBAUTHN_ORIGIN`" + ` (e.g. ` + "`https://code.yourcompany.com`" + `) and ` + "`ORCHARD_WEBAUTHN_RPID`" + ` (e.g. ` + "`code.yourcompany.com`" + `)
 
-## 5. Self-Hosted Licensing & Limits
+## 5. True Self-Hosted Mode
 
-When you run Orchard on your own infrastructure without hosted billing flags (` + "`ORCHARD_ENFORCE_PRO_ENTITLEMENTS`" + ` unset or ` + "`false`" + `), **all features are unlocked** — unlimited private repos, semantic search, context packing, multi-agent coordination, and custom grammars with zero telemetry or license-key phone-home.`
+By default (` + "`ORCHARD_MODE=self-hosted`" + `), Orchard runs cleanly as your own code host with **all features unlocked**, zero pricing pages or upsell UI, zero metered search quotas, and zero telemetry or license-key phone-home.`
 
 	case "concepts":
 		return "Structural Concepts", `# Structural Version Control Concepts
@@ -817,11 +888,11 @@ You can work with Orchard using **standard Git**, the **Graft CLI**, or the **` 
 
 Every repository exposes Git Smart HTTP (and optional SSH):
 
-` + "```bash\ngit clone https://orchard.m31labs.dev/git/owner/repo.git\ngit checkout -b feat/billing\ngit commit -m \"update invoice tax calculation\"\ngit push -u origin feat/billing\n```" + `
+` + "```bash\ngit clone " + origin + "/git/owner/repo.git\ngit checkout -b feat/billing\ngit commit -m \"update invoice tax calculation\"\ngit push -u origin feat/billing\n```" + `
 
 ## Graft CLI (Entity-Native Sync + Live Agent Relay)
 
-` + "```bash\n# Clone using Graft\ngraft clone https://orchard.m31labs.dev/graft/owner/repo\n\n# Push commits along with the precomputed structural index\ngraft push origin main --with-index\n\n# Connect a coding agent to the repository's live coordination relay\ngraft mcp serve --watch --relay-url https://orchard.m31labs.dev/graft/owner/repo\n```" + `
+` + "```bash\n# Clone using Graft\ngraft clone " + origin + "/graft/owner/repo\n\n# Push commits along with the precomputed structural index\ngraft push origin main --with-index\n\n# Connect a coding agent to the repository's live coordination relay\ngraft mcp serve --watch --relay-url " + origin + "/graft/owner/repo\n```" + `
 
 ## Orchard CLI Commands
 
@@ -879,11 +950,11 @@ Orchard ships with **36 built-in MCP tools** via ` + "`orchard mcp`" + ` plus li
 
 Create a scoped agent token in **Account Settings → API Tokens** (or ` + "`orchard token create`" + `), then add Orchard to your MCP config (` + "`.mcp.json`" + ` or editor settings):
 
-` + "```json\n{\n  \"mcpServers\": {\n    \"orchard\": {\n      \"command\": \"orchard\",\n      \"args\": [\"mcp\"],\n      \"env\": {\n        \"ORCHARD_URL\": \"https://orchard.m31labs.dev\",\n        \"ORCHARD_TOKEN\": \"your-scoped-agent-token\"\n      }\n    }\n  }\n}\n```" + `
+` + "```json\n{\n  \"mcpServers\": {\n    \"orchard\": {\n      \"command\": \"orchard\",\n      \"args\": [\"mcp\"],\n      \"env\": {\n        \"ORCHARD_URL\": \"" + origin + "\",\n        \"ORCHARD_TOKEN\": \"your-scoped-agent-token\"\n      }\n    }\n  }\n}\n```" + `
 
 For real-time multi-agent lease notifications and speculative merge queue updates, pair with Graft's relay watcher:
 
-` + "```bash\ngraft mcp serve --watch --relay-url https://orchard.m31labs.dev/graft/owner/repo\n```" + `
+` + "```bash\ngraft mcp serve --watch --relay-url " + origin + "/graft/owner/repo\n```" + `
 
 ## Built-in MCP Tool Catalog (36 Tools)
 
@@ -921,7 +992,7 @@ Keep Orchard as your day-to-day structural forge (entity diffs, semantic search,
 
 ### Step 1 — Push Your Existing Repository to Orchard
 
-` + "```bash\ngit remote add orchard https://orchard.m31labs.dev/git/you/your-repo.git\ngit push orchard --all\ngit push orchard --tags\n```" + `
+` + "```bash\ngit remote add orchard " + origin + "/git/you/your-repo.git\ngit push orchard --all\ngit push orchard --tags\n```" + `
 
 Orchard immediately builds the entity index, call graph, semantic search index, and discovers any custom language grammars inside your repository.
 
@@ -938,6 +1009,10 @@ From that point on, every push to Orchard — whether via ` + "`git push`" + `, 
 When creating a new repository at **[/new](/new)**, you can import an existing public or private Git URL directly into Orchard in one click.`
 
 	default:
+		startFirst := "- **[Server Configuration](/docs/self-host)** — Configure SQLite/PostgreSQL, OAuth/OIDC, Passkeys, and SSH"
+		if hostedMode {
+			startFirst = "- **[Self-Hosting Guide](/docs/self-host)** — Run Orchard locally with SQLite or in production with Docker & PostgreSQL"
+		}
 		return "Overview", `# Orchard Documentation
 
 Welcome to **Orchard** — open-source structural code hosting built for humans and coding agents, compiled as a single zero-Node Go binary.
@@ -948,10 +1023,10 @@ Welcome to **Orchard** — open-source structural code hosting built for humans 
 3. **36 Native MCP Tools & Multi-Agent Relay** — Connect Claude Code, Cursor, or Codex directly to live branch leases and structural code intelligence.
 4. **Git-Native + Automatic GitHub Mirrors** — Push with standard ` + "`git`" + ` or ` + "`graft`" + `, and mirror automatically to GitHub without changing your workflow.
 5. **Custom Repository Languages** — Drop a ` + "`grammar.json`" + `, ` + "`grammar.js`" + `, ` + "`tree-sitter.json`" + `, or ` + "`*.blob`" + ` into any repo for instant highlighting on first view.
-6. **Self-Host in 60 Seconds** — One static Go binary with SQLite or PostgreSQL, OAuth/OIDC, Passkeys, ` + "`.graftowners`" + `, and post-quantum commit signing.
+6. **Governance & Post-Quantum Security** — Assign ownership per symbol with ` + "`.graftowners`" + `, enforce merge gates, and sign commits with ML-DSA-65 + Ed25519.
 
 ## Where to Start
-- **[Self-Hosting Guide](/docs/self-host)** — Run Orchard locally with SQLite or in production with Docker & PostgreSQL
+` + startFirst + `
 - **[Migrate & GitHub Mirror](/docs/migrate)** — Push an existing Git repo and enable automatic GitHub push mirrors
 - **[MCP & Agents](/docs/mcp)** — Connect Claude Code, Cursor, or Codex to all 36 MCP tools
 - **[Governance & Security](/docs/governance)** — Configure ` + "`.graftowners`" + `, merge gates, and ML-DSA-65 commit signing
@@ -1094,10 +1169,24 @@ func (u *UI) pageLogin(ctx *server.Context) gosx.Node {
 
 func (u *UI) pageSignup(ctx *server.Context) gosx.Node {
 	caps := u.authCaps()
+	subtitle := "Create your account on this Orchard instance to host Git and Graft repositories, inspect entity diffs, and connect coding agents."
+	emailPlaceholder := "ada@example.com"
+	var planBanner gosx.Node = gosx.Text("")
+	if u.deps.HostedMode {
+		subtitle = "Host Git and Graft repositories with entity diffs, PR impact analysis, semantic search, and automatic GitHub mirroring."
+		emailPlaceholder = "ada@company.com"
+		switch strings.ToLower(strings.TrimSpace(ctx.Request.URL.Query().Get("plan"))) {
+		case "pro":
+			planBanner = gosx.El("div", gosx.Attrs(gosx.Attr("class", "alert alert-info"), gosx.Attr("style", "margin-bottom:1rem;font-size:0.84rem")), gosx.Text("Selected plan: Orchard Pro ($19/month) — create your account first, then manage your plan in Settings."))
+		case "team":
+			planBanner = gosx.El("div", gosx.Attrs(gosx.Attr("class", "alert alert-info"), gosx.Attr("style", "margin-bottom:1rem;font-size:0.84rem")), gosx.Text("Selected plan: Orchard Team ($49/human seat/mo · Unlimited Agents) — create your account to get started."))
+		}
+	}
 	body := gosx.El("div", gosx.Attrs(gosx.Attr("class", "container-narrow section")),
 		gosx.El("div", gosx.Attrs(gosx.Attr("class", "card card-padded auth-card")),
 			gosx.El("h1", gosx.Attrs(gosx.Attr("style", "margin:0 0 0.35rem;font-size:1.45rem")), gosx.Text("Create your Orchard account")),
-			gosx.El("p", gosx.Attrs(gosx.Attr("style", "margin:0 0 1.35rem;font-size:0.86rem;color:var(--muted-fg)")), gosx.Text("Host Git and Graft repositories with entity diffs, PR impact analysis, semantic search, and automatic GitHub mirroring.")),
+			gosx.El("p", gosx.Attrs(gosx.Attr("style", "margin:0 0 1.35rem;font-size:0.86rem;color:var(--muted-fg)")), gosx.Text(subtitle)),
+			planBanner,
 			renderOAuthButtons(caps.OAuthProviders, "/dashboard", "Continue with"),
 			gosx.El("form", gosx.Attrs(gosx.Attr("data-orchard-form", "signup"), gosx.Attr("data-method", "POST"), gosx.Attr("data-endpoint", "/api/v1/auth/register"), gosx.Attr("data-redirect", "/dashboard")),
 				gosx.El("div", gosx.Attrs(gosx.Attr("data-form-status", "1"), gosx.Attr("style", "display:none;margin-bottom:0.85rem"))),
@@ -1107,7 +1196,7 @@ func (u *UI) pageSignup(ctx *server.Context) gosx.Node {
 				),
 				gosx.El("div", gosx.Attrs(gosx.Attr("class", "field")),
 					gosx.El("label", gosx.Text("Email")),
-					gosx.El("input", gosx.Attrs(gosx.Attr("type", "email"), gosx.Attr("name", "email"), gosx.Attr("required", "true"), gosx.Attr("autocomplete", "email"), gosx.Attr("placeholder", "ada@m31labs.dev"), gosx.Attr("class", "input"))),
+					gosx.El("input", gosx.Attrs(gosx.Attr("type", "email"), gosx.Attr("name", "email"), gosx.Attr("required", "true"), gosx.Attr("autocomplete", "email"), gosx.Attr("placeholder", emailPlaceholder), gosx.Attr("class", "input"))),
 				),
 				gosx.El("button", gosx.Attrs(gosx.Attr("type", "submit"), gosx.Attr("class", "btn btn-primary"), gosx.Attr("style", "width:100%")), gosx.Text("Create Account")),
 			),

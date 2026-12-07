@@ -37,6 +37,9 @@ func gsxEmptyState(title, description, actionLabel, actionHref string) gosx.Node
 	})
 }
 
-func gsxFooterChrome(version string) gosx.Node {
-	return components.FooterChrome(components.FooterChromeProps{Version: version})
+func gsxFooterChrome(version string, hostedMode bool) gosx.Node {
+	if hostedMode {
+		return components.FooterChrome(components.FooterChromeProps{Version: version})
+	}
+	return components.SelfHostedFooterChrome(components.FooterChromeProps{Version: version})
 }

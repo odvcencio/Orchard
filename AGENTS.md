@@ -2,12 +2,12 @@
 
 ## Stack-First Rule
 
-**Before using any tool, skill, or workflow, invoke the `orchard-stack-first` skill.** This is non-negotiable. The Orchard stack (graft, gts-suite, gotreesitter, Orchard platform) is the primary toolchain for all work in this repository.
+**Before using any tool, skill, or workflow, invoke the `orchard-stack-first` skill.** This is non-negotiable. The Orchard stack (graft, canopy, gotreesitter, Orchard platform) is the primary toolchain for all work in this repository.
 
 Concretely:
 - `graft` over `git` — git is the mirror
 - `buckley commit --yes -min -graft` for all commits
-- `gts` CLI for code analysis before reading code manually
+- `canopy` CLI for code analysis before reading code manually
 - `graft coord` for multi-agent work
 - Orchard API for code intelligence queries
 
@@ -15,10 +15,10 @@ Concretely:
 
 When invoking other skills, the stack-first rule applies WITHIN them:
 
-- **brainstorming** — use `gts callgraph` and `gts impact` to understand existing code before proposing changes
-- **writing-plans** — reference `gts hotspot` output to identify complexity targets; plan commits via `buckley -graft`
+- **brainstorming** — use `canopy callgraph` and `canopy impact` to understand existing code before proposing changes
+- **writing-plans** — reference `canopy hotspot` output to identify complexity targets; plan commits via `buckley -graft`
 - **executing-plans** — all subagents use `graft coord` with tree species names; all commits via `buckley -graft`
-- **systematic-debugging** — use `gts callgraph --reverse` and `gts refs` to trace bug origins before proposing fixes
+- **systematic-debugging** — use `canopy callgraph --reverse` and `canopy refs` to trace bug origins before proposing fixes
 - **dispatching-parallel-agents** — register agents via `graft workon --as`, monitor via `graft coord feed`
 - **verification-before-completion** — run `graft coord check` for conflicts, `go build ./...`, `go test ./...`
 

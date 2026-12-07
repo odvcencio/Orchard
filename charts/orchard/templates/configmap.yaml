@@ -13,6 +13,7 @@ data:
   ORCHARD_STORAGE_PATH: "/data/repos"
   {{- if .Values.ssh.enabled }}
   ORCHARD_SSH_PORT: {{ .Values.ssh.port | default 2222 | quote }}
+  ORCHARD_SSH_HOST_KEY_PATH: {{ .Values.ssh.hostKeyPath | default "/data/repos/ssh_host_ed25519_key" | quote }}
   {{- end }}
   {{- if .Values.config.cors.allowedOrigins }}
   ORCHARD_CORS_ALLOW_ORIGINS: {{ join "," .Values.config.cors.allowedOrigins | quote }}

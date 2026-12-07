@@ -6,6 +6,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/odvcencio/orchard/internal/auth"
 )
 
 const repoEventKeepAliveInterval = 25 * time.Second
@@ -15,6 +17,7 @@ func (s *Server) handleRepoEvents(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	claims := auth.GetClaims(r.Context())
 	controller := http.NewResponseController(w)
 
 	w.Header().Set("Content-Type", "text/event-stream")
@@ -52,6 +55,27 @@ func (s *Server) handleRepoEvents(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		case <-ticker.C:
+			// Re-verify authorization periodically so revoked sessions/tokens
+			// or newly-privatized repositories stop streaming promptly.
+			currentRepo, err := s.repoSvc.GetByID(r.Context(), repo.ID)
+			if err != nil || currentRepo == nil {
+				return
+			}
+			if currentRepo.IsPrivate {
+				if claims == nil || claims.UserID <= 0 || !claims.CanAccessRepo(currentRepo.ID) {
+					return
+				}
+				if claims.SessionID != "" {
+					sess, err := s.db.GetUserSession(r.Context(), claims.SessionID)
+					if err != nil || sess == nil || sess.RevokedAt != nil || sess.ExpiresAt.Before(time.Now().UTC()) {
+						return
+					}
+				}
+				allowed, err := s.userHasRepoPermission(r.Context(), currentRepo, claims.UserID, repoActionRead)
+				if err != nil || !allowed {
+					return
+				}
+			}
 			if _, err := fmt.Fprint(w, ": ping\n\n"); err != nil {
 				return
 			}

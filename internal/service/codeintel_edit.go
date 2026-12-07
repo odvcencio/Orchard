@@ -2,12 +2,15 @@ package service
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"os"
 	"strings"
 	"time"
 
 	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/orchard/internal/apperr"
 	gotstore "github.com/odvcencio/orchard/internal/graftstore"
 )
 
@@ -178,18 +181,22 @@ func (s *CodeIntelService) EntityEdit(ctx context.Context, owner, repo string, r
 		return nil, fmt.Errorf("write commit: %w", err)
 	}
 
-	// Update the branch ref.
+	// Update the branch ref using CAS against the exact commit we built the
+	// edit from (or expected-absent "" when creating a brand new branch).
 	refName := "heads/" + branch
-	currentHash, err := store.Refs.Get(refName)
-	if err != nil {
-		// Branch doesn't exist yet — create it.
-		if setErr := store.Refs.Set(refName, newCommitHash); setErr != nil {
-			return nil, fmt.Errorf("create branch ref: %w", setErr)
+	expectedOld := commitHash
+	if _, getErr := store.Refs.Get(refName); getErr != nil {
+		if !errors.Is(getErr, os.ErrNotExist) && !strings.Contains(strings.ToLower(getErr.Error()), "no such file") {
+			return nil, fmt.Errorf("read target branch ref: %w", getErr)
 		}
-	} else {
-		if err := store.Refs.Update(refName, &currentHash, &newCommitHash); err != nil {
-			return nil, fmt.Errorf("update branch ref (conflict?): %w", err)
+		expectedOld = ""
+	}
+	if err := store.Refs.Update(refName, &expectedOld, &newCommitHash); err != nil {
+		var mismatch *gotstore.RefCASMismatchError
+		if errors.As(err, &mismatch) {
+			return nil, apperr.Newf(apperr.Conflict, err, "branch %q moved concurrently during entity edit", branch)
 		}
+		return nil, fmt.Errorf("update branch ref: %w", err)
 	}
 
 	// Extract the entity info from the modified file for the response.

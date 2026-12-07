@@ -86,9 +86,24 @@ func RunStdio(svc *Service, in io.Reader, out io.Writer, _ io.Writer) error {
 	}
 }
 
+func readLineBounded(reader *bufio.Reader, maxBytes int) ([]byte, error) {
+	var line []byte
+	for {
+		chunk, err := reader.ReadSlice('\n')
+		if len(line)+len(chunk) > maxBytes {
+			return nil, fmt.Errorf("MCP message exceeds %d byte limit", maxBytes)
+		}
+		line = append(line, chunk...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		return line, err
+	}
+}
+
 func readMCPMessage(reader *bufio.Reader) ([]byte, bool, error) {
 	for {
-		line, err := reader.ReadBytes('\n')
+		line, err := readLineBounded(reader, maxMCPMessageSize)
 		if err != nil {
 			if errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) == 0 {
 				return nil, false, io.EOF
@@ -134,11 +149,11 @@ func readMCPMessage(reader *bufio.Reader) ([]byte, bool, error) {
 			return nil, true, hdrErr
 		}
 		for {
-			hdrLine, hdrReadErr := reader.ReadString('\n')
+			hdrBytes, hdrReadErr := readLineBounded(reader, 16<<10)
 			if hdrReadErr != nil {
 				return nil, true, fmt.Errorf("read MCP headers: %w", hdrReadErr)
 			}
-			hdrTrimmed := strings.TrimSpace(hdrLine)
+			hdrTrimmed := strings.TrimSpace(string(hdrBytes))
 			if hdrTrimmed == "" {
 				break
 			}

@@ -1,7 +1,9 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
+	"errors"
 	"io"
 	"log/slog"
 	"net/http"
@@ -14,7 +16,7 @@ const maxEditBodyBytes = 50 << 20 // 50MB per-route override
 
 func (s *Server) handleCreateCommit(w http.ResponseWriter, r *http.Request) {
 	claims := auth.GetClaims(r.Context())
-	_, ok := s.authorizeRepoActionRequest(w, r, repoActionPush)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionPush)
 	if !ok {
 		return
 	}
@@ -32,6 +34,23 @@ func (s *Server) handleCreateCommit(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Author == "" {
 		req.Author = claims.Username
+	}
+
+	// Enforce branch protection rules on direct web commits (web commits are
+	// unsigned and bypass PR review/check gates).
+	if s.prSvc != nil && repo != nil {
+		rule, err := s.prSvc.GetBranchProtectionRule(r.Context(), repo.ID, req.Branch)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			slog.Error("check branch protection", "error", err)
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if rule != nil && rule.Enabled && (rule.RequireApprovals || rule.RequireStatusChecks ||
+			rule.RequireEntityOwnerApproval || rule.RequireLintPass ||
+			rule.RequireNoNewDeadCode || rule.RequireSignedCommits) {
+			jsonError(w, "direct commits are blocked on protected branch "+req.Branch+"; open a pull request", http.StatusForbidden)
+			return
+		}
 	}
 
 	owner := r.PathValue("owner")

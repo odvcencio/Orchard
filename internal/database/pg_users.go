@@ -131,7 +131,15 @@ func (p *PostgresDB) UpdateUserPassword(ctx context.Context, userID int64, passw
 
 func (p *PostgresDB) UpdateUserProfile(ctx context.Context, userID int64, username, email string) error {
 	tenantID := tenantIDForContext(ctx)
-	_, err := p.db.ExecContext(ctx, `UPDATE users SET username = $1, email = $2 WHERE id = $3 AND tenant_id = $4`, username, email, userID, tenantID)
+	_, err := p.db.ExecContext(ctx,
+		`UPDATE users
+		 SET username = $1,
+		     email = $2,
+		     email_verified = CASE WHEN LOWER(email) = LOWER($2) THEN email_verified ELSE FALSE END,
+		     email_verified_at = CASE WHEN LOWER(email) = LOWER($2) THEN email_verified_at ELSE NULL END
+		 WHERE id = $3 AND tenant_id = $4`,
+		username, email, userID, tenantID,
+	)
 	return err
 }
 

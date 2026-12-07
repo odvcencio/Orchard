@@ -320,7 +320,10 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 						sendReceivePackResult(w, fmt.Sprintf("unpack error: write tree: %v", err), nil, nil, useSideband)
 						return nil
 					}
-					_ = writeRawGitObject(store, string(gitHash), obj.Data)
+					if err := writeRawGitObject(store, string(gitHash), obj.Data); err != nil {
+						sendReceivePackResult(w, fmt.Sprintf("unpack error: write raw tree: %v", err), nil, nil, useSideband)
+						return nil
+					}
 					knownGotByGit[string(gitHash)] = string(gotHash)
 					pendingMappings = append(pendingMappings, models.HashMapping{
 						RepoID: numericRepoID, GotHash: string(gotHash), GitHash: string(gitHash), ObjectType: "tree",
@@ -348,7 +351,10 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 						sendReceivePackResult(w, fmt.Sprintf("unpack error: write commit: %v", err), nil, nil, useSideband)
 						return nil
 					}
-					_ = writeRawGitObject(store, string(gitHash), obj.Data)
+					if err := writeRawGitObject(store, string(gitHash), obj.Data); err != nil {
+						sendReceivePackResult(w, fmt.Sprintf("unpack error: write raw commit: %v", err), nil, nil, useSideband)
+						return nil
+					}
 					knownGotByGit[string(gitHash)] = string(gotHash)
 					pendingMappings = append(pendingMappings, models.HashMapping{
 						RepoID: numericRepoID, GotHash: string(gotHash), GitHash: string(gitHash), ObjectType: "commit",
@@ -372,7 +378,10 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 						sendReceivePackResult(w, fmt.Sprintf("unpack error: write tag: %v", err), nil, nil, useSideband)
 						return nil
 					}
-					_ = writeRawGitObject(store, string(gitHash), obj.Data)
+					if err := writeRawGitObject(store, string(gitHash), obj.Data); err != nil {
+						sendReceivePackResult(w, fmt.Sprintf("unpack error: write raw tag: %v", err), nil, nil, useSideband)
+						return nil
+					}
 					knownGotByGit[string(gitHash)] = string(gotHash)
 					pendingMappings = append(pendingMappings, models.HashMapping{
 						RepoID: numericRepoID, GotHash: string(gotHash), GitHash: string(gitHash), ObjectType: "tag",
@@ -436,6 +445,10 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 					continue
 				}
 				refErrors[u.refName] = err.Error()
+				continue
+			}
+			if b.postRefUpdate != nil {
+				b.postRefUpdate(ctx, owner, repo, numericRepoID, u.storageRef, "")
 			}
 			continue
 		}
@@ -584,6 +597,7 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 	var packObjects []PackfileObject
 	var uploadErr *uploadPackError
 	sentGot := make(map[object.Hash]bool)
+	sentGit := make(map[string]bool)
 
 	for _, wantGitHash := range wants {
 		gotHash, err := b.db.GetGotHash(ctx, numericRepoID, string(wantGitHash))
@@ -592,7 +606,13 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 		}
 
 		missing, err := walkGotObjects(store.Objects, object.Hash(gotHash), func(h object.Hash) bool {
-			return haveSet[h] || sentGot[h]
+			if haveSet[h] {
+				return true
+			}
+			if string(h) == gotHash && !sentGit[string(wantGitHash)] {
+				return false
+			}
+			return sentGot[h]
 		})
 		if err != nil {
 			uploadErr = &uploadPackError{http.StatusUnprocessableEntity, fmt.Sprintf("invalid object graph: %v", err), useSideband}
@@ -600,10 +620,6 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 		}
 
 		for _, m := range missing {
-			if sentGot[m] {
-				continue
-			}
-			sentGot[m] = true
 			objType, data, err := store.Objects.Read(m)
 			if err != nil {
 				uploadErr = &uploadPackError{http.StatusUnprocessableEntity, fmt.Sprintf("read object %s: %v", m, err), useSideband}
@@ -617,12 +633,22 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 				}
 			}
 			if gitData == nil {
+				if sentGot[m] {
+					continue
+				}
 				gitData, err = convertGotToGitDataWithStore(store, m, objType, data, store.Objects, ctx, b.db, numericRepoID)
 				if err != nil {
 					uploadErr = &uploadPackError{http.StatusUnprocessableEntity, fmt.Sprintf("convert object %s to git: %v", m, err), useSideband}
 					break
 				}
 			}
+			gitID := gitHashRaw(gitType, gitData)
+			if sentGit[gitID] {
+				sentGot[m] = true
+				continue
+			}
+			sentGit[gitID] = true
+			sentGot[m] = true
 			packObjects = append(packObjects, PackfileObject{Type: gitType, Data: gitData})
 		}
 		if uploadErr != nil {

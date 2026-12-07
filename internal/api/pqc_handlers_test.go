@@ -2,6 +2,7 @@ package api_test
 
 import (
 	"bytes"
+	"crypto/tls"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
@@ -36,13 +37,21 @@ func TestPQCPostureAndKeygenEndpoints(t *testing.T) {
 		t.Fatalf("expected webhook PQC fingerprint, got %q", fp)
 	}
 
-	// 1b. Native TLS mode (TLSEnabled=true) advertises X25519MLKEM768.
+	// 1b. Native TLS mode (TLSEnabled=true) advertises X25519MLKEM768 only when negotiated.
 	tlsSrv, _ := setupTestServerWithOptions(t, api.ServerOptions{TLSEnabled: true})
 	tlsReq := httptest.NewRequest(http.MethodGet, "/api/v1/security/pqc", nil)
+	tlsReq.TLS = &tls.ConnectionState{CurveID: tls.X25519MLKEM768}
 	tlsRec := httptest.NewRecorder()
 	tlsSrv.ServeHTTP(tlsRec, tlsReq)
 	if got := tlsRec.Header().Get("X-Orchard-PQC-KEM"); got != "X25519MLKEM768" {
-		t.Fatalf("expected X-Orchard-PQC-KEM=X25519MLKEM768 with TLSEnabled=true, got %q", got)
+		t.Fatalf("expected X-Orchard-PQC-KEM=X25519MLKEM768 when negotiated, got %q", got)
+	}
+	classicalReq := httptest.NewRequest(http.MethodGet, "/api/v1/security/pqc", nil)
+	classicalReq.TLS = &tls.ConnectionState{CurveID: tls.X25519}
+	classicalRec := httptest.NewRecorder()
+	tlsSrv.ServeHTTP(classicalRec, classicalReq)
+	if got := classicalRec.Header().Get("X-Orchard-PQC-KEM"); got != "" {
+		t.Fatalf("expected empty X-Orchard-PQC-KEM for classical X25519 TLS, got %q", got)
 	}
 	var tlsPosture map[string]any
 	if err := json.Unmarshal(tlsRec.Body.Bytes(), &tlsPosture); err != nil {

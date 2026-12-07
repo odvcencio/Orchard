@@ -10,6 +10,7 @@ import (
 	"io/fs"
 	"log/slog"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -159,6 +160,7 @@ func NewServerWithOptions(db database.DB, authSvc *auth.Service, repoSvc *servic
 		slog.Warn("sync indexing is deprecated and will be removed; set ORCHARD_ENABLE_ASYNC_INDEXING=true")
 	}
 	launchPolicy := newLaunchPolicy(db, launchPolicyConfig{
+		HostedMode:               opts.HostedMode,
 		RestrictPublicOnly:       opts.RestrictToPublic,
 		MaxPublicRepos:           opts.MaxPublicRepos,
 		RequirePrivatePlan:       opts.RequirePrivatePlan,
@@ -250,6 +252,7 @@ func (s *Server) buildHandler() http.Handler {
 			return corsMiddleware(s.corsAllowedOrigins, next)
 		},
 		s.securityHeadersMiddleware,
+		s.csrfOriginMiddleware,
 		func(next http.Handler) http.Handler {
 			return requestRateLimitMiddleware(s.clientIPResolver, s.rateLimiter, next)
 		},
@@ -844,6 +847,56 @@ func (s *Server) graftCoordRefs(next http.Handler, postUpdate func(context.Conte
 			return
 		}
 
+		// Pre-validate every coordination blob ref CAS expectation before mutating
+		// either commit/tag refs or blob refs so mixed batches do not partially apply.
+		type preparedCoordBlob struct {
+			update  graftCoordRefUpdate
+			refName string
+			current object.Hash
+		}
+		preparedBlobs := make([]preparedCoordBlob, 0, len(blobs.Updates))
+		for _, update := range blobs.Updates {
+			name := strings.TrimPrefix(update.Name, "refs/")
+			cur, getErr := store.Refs.Get(name)
+			if getErr != nil {
+				if !os.IsNotExist(getErr) && !strings.Contains(strings.ToLower(getErr.Error()), "no such file") {
+					slog.Error("read coordination ref", "ref", update.Name, "error", getErr)
+					http.Error(w, "could not read coordination ref", http.StatusInternalServerError)
+					return
+				}
+				cur = ""
+			}
+			if update.Old != nil && cur != *update.Old {
+				jsonResponse(w, http.StatusConflict, map[string]string{
+					"code": "ref_conflict", "error": "stale old hash",
+				})
+				return
+			}
+			preparedBlobs = append(preparedBlobs, preparedCoordBlob{
+				update:  update,
+				refName: name,
+				current: cur,
+			})
+		}
+
+		// Record pre-existing values for other.Updates so we can roll them back if
+		// any coordination blob CAS fails after other.Updates is applied.
+		type appliedRefSnapshot struct {
+			refName string
+			oldHash object.Hash
+			newHash object.Hash
+		}
+		var otherSnapshots []appliedRefSnapshot
+		for _, u := range other.Updates {
+			name := strings.TrimPrefix(u.Name, "refs/")
+			cur, _ := store.Refs.Get(name)
+			otherSnapshots = append(otherSnapshots, appliedRefSnapshot{
+				refName: name,
+				oldHash: cur,
+				newHash: *u.New,
+			})
+		}
+
 		updated := make(map[string]object.Hash, len(updates))
 		if len(other.Updates) > 0 {
 			// Prevalidate commit graphs through the protocol before applying any
@@ -864,23 +917,57 @@ func (s *Server) graftCoordRefs(next http.Handler, postUpdate func(context.Conte
 				updated[update.Name] = *update.New
 			}
 		}
-		for _, update := range blobs.Updates {
-			name := strings.TrimPrefix(update.Name, "refs/")
-			err := store.Refs.Update(name, update.Old, update.New)
+
+		var appliedBlobs []appliedRefSnapshot
+		rollbackAll := func() {
+			for i := len(appliedBlobs) - 1; i >= 0; i-- {
+				snap := appliedBlobs[i]
+				expected := snap.newHash
+				if snap.oldHash == "" {
+					_ = store.Refs.Update(snap.refName, &expected, nil)
+				} else {
+					restore := snap.oldHash
+					_ = store.Refs.Update(snap.refName, &expected, &restore)
+				}
+			}
+			for i := len(otherSnapshots) - 1; i >= 0; i-- {
+				snap := otherSnapshots[i]
+				expected := snap.newHash
+				if snap.oldHash == "" {
+					_ = store.Refs.Update(snap.refName, &expected, nil)
+				} else {
+					restore := snap.oldHash
+					_ = store.Refs.Update(snap.refName, &expected, &restore)
+				}
+			}
+		}
+
+		for _, pb := range preparedBlobs {
+			update := pb.update
+			err := store.Refs.Update(pb.refName, update.Old, update.New)
 			var conflict *gotstore.RefCASMismatchError
 			switch {
 			case errors.As(err, &conflict):
+				rollbackAll()
 				jsonResponse(w, http.StatusConflict, map[string]string{
 					"code": "ref_conflict", "error": "stale old hash",
 				})
 				return
 			case err != nil:
+				rollbackAll()
 				slog.Error("update coordination ref", "ref", update.Name, "error", err)
 				http.Error(w, "could not update coordination ref", http.StatusInternalServerError)
 				return
 			}
+			appliedBlobs = append(appliedBlobs, appliedRefSnapshot{
+				refName: pb.refName,
+				oldHash: pb.current,
+				newHash: *update.New,
+			})
 			updated[update.Name] = *update.New
-			postUpdate(r.Context(), owner, repo, update.Name, *update.New)
+		}
+		for _, pb := range preparedBlobs {
+			postUpdate(r.Context(), owner, repo, pb.update.Name, *pb.update.New)
 		}
 
 		jsonResponse(w, http.StatusOK, map[string]any{"status": "ok", "updated": updated})

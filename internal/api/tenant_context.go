@@ -3,12 +3,19 @@ package api
 import (
 	"net/http"
 	"net/textproto"
+	"regexp"
 	"strings"
 
 	"github.com/odvcencio/orchard/internal/database"
 )
 
 const defaultTenantHeader = "X-Orchard-Tenant-ID"
+
+var validTenantIDPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+
+func isValidTenantID(tenantID string) bool {
+	return validTenantIDPattern.MatchString(tenantID)
+}
 
 type tenantContextOptions struct {
 	enabled         bool
@@ -37,12 +44,20 @@ func tenantContextMiddleware(opts tenantContextOptions, ipResolver clientIPResol
 		tenantID := opts.defaultTenantID
 		if ipResolver.trustXForwardedFor(r) {
 			if headerTenantID := firstHeaderToken(r.Header.Values(opts.headerName)); headerTenantID != "" {
+				if !isValidTenantID(headerTenantID) {
+					jsonError(w, "invalid tenant identifier", http.StatusBadRequest)
+					return
+				}
 				tenantID = headerTenantID
 			}
 		}
 
 		if tenantID == "" {
 			next.ServeHTTP(w, r)
+			return
+		}
+		if !isValidTenantID(tenantID) {
+			jsonError(w, "invalid tenant identifier", http.StatusBadRequest)
 			return
 		}
 

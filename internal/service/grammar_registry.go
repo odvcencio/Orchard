@@ -732,10 +732,12 @@ func (gr *GrammarRegistry) buildCandidate(
 	}
 
 	// Partition extensions into globally safe (non-colliding with built-ins) vs repo-scoped.
-	isPrivateRepo := false
+	// Default to private/repo-scoped so a transient metadata lookup error can never
+	// publish a private repository's grammar into the global extension registry.
+	isPrivateRepo := true
 	if gr.browse != nil && gr.browse.repoSvc != nil {
-		if repoModel, err := gr.browse.repoSvc.Get(ctx, owner, repo); err == nil && repoModel != nil && repoModel.IsPrivate {
-			isPrivateRepo = true
+		if repoModel, err := gr.browse.repoSvc.Get(ctx, owner, repo); err == nil && repoModel != nil && !repoModel.IsPrivate {
+			isPrivateRepo = false
 		}
 	}
 

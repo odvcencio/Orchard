@@ -394,10 +394,19 @@ func cmdPRMerge(args []string) {
 	if err != nil {
 		fatal(err)
 	}
-	respData, err := client.post(context.Background(), fmt.Sprintf("/api/v1/repos/%s/%s/pulls/%d/merge", owner, repo, *number), map[string]any{
-		"merge_method":         *method,
-		"delete_source_branch": *deleteSourceBranch,
+	deleteSourceBranchSet := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == "delete-source-branch" {
+			deleteSourceBranchSet = true
+		}
 	})
+	payload := map[string]any{
+		"merge_method": *method,
+	}
+	if deleteSourceBranchSet {
+		payload["delete_source_branch"] = *deleteSourceBranch
+	}
+	respData, err := client.post(context.Background(), fmt.Sprintf("/api/v1/repos/%s/%s/pulls/%d/merge", owner, repo, *number), payload)
 	if err != nil {
 		fatal(err)
 	}

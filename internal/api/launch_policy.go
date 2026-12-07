@@ -53,6 +53,7 @@ type launchPolicyEvaluator interface {
 }
 
 type launchPolicyConfig struct {
+	HostedMode               bool
 	RestrictPublicOnly       bool
 	MaxPublicRepos           int
 	RequirePrivatePlan       bool
@@ -65,6 +66,7 @@ type launchPolicyConfig struct {
 
 type arbiterLaunchPolicy struct {
 	db                       database.DB
+	hostedMode               bool
 	restrictPublicOnly       bool
 	maxPublicRepos           int
 	requirePrivatePlan       bool
@@ -125,6 +127,7 @@ type repoTransferPolicyFacts struct {
 func newLaunchPolicy(db database.DB, cfg launchPolicyConfig) launchPolicyEvaluator {
 	return &arbiterLaunchPolicy{
 		db:                       db,
+		hostedMode:               cfg.HostedMode,
 		restrictPublicOnly:       cfg.RestrictPublicOnly,
 		maxPublicRepos:           cfg.MaxPublicRepos,
 		requirePrivatePlan:       cfg.RequirePrivatePlan,
@@ -333,6 +336,7 @@ func (p *arbiterLaunchPolicy) repoReleasesEnabled(repo *models.Repository) bool 
 	_, ownerAllowed := p.releaseAllowed[normalizeUsernameKey(repo.OwnerName)]
 	matched, err := p.evalRules(p.releaseAccessRules, map[string]any{
 		"policy": map[string]any{
+			"hosted_mode":               p.hostedMode,
 			"release_allowlist_enabled": len(p.releaseAllowed) > 0,
 		},
 		"repo": map[string]any{

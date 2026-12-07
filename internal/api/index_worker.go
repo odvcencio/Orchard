@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/jobs"
 	"github.com/odvcencio/orchard/internal/models"
 	"golang.org/x/sync/errgroup"
@@ -38,6 +39,9 @@ func (s *Server) processIndexingJob(ctx context.Context, job *models.IndexingJob
 		return fmt.Errorf("commit hash is required")
 	}
 
+	if tenantID := strings.TrimSpace(job.TenantID); tenantID != "" {
+		ctx = database.WithTenantID(ctx, tenantID)
+	}
 	store, err := s.repoSvc.OpenStoreByID(ctx, job.RepoID)
 	if err != nil {
 		return err

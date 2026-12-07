@@ -1,8 +1,11 @@
 rule ReleaseAccessPolicy priority 1 {
     when {
-        policy.release_allowlist_enabled == true
-        and repo.owner_is_user == true
-        and repo.owner_release_allowed == true
+        (policy.hosted_mode == false and policy.release_allowlist_enabled == false)
+        or (
+            policy.release_allowlist_enabled == true
+            and repo.owner_is_user == true
+            and repo.owner_release_allowed == true
+        )
     }
     then EnableReleases {}
     otherwise DisableReleases {}

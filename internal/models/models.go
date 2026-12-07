@@ -758,6 +758,7 @@ const (
 type IndexingJob struct {
 	ID            int64          `json:"id"`
 	RepoID        int64          `json:"repo_id"`
+	TenantID      string         `json:"tenant_id,omitempty"`
 	CommitHash    string         `json:"commit_hash"`
 	JobType       IndexJobType   `json:"job_type"`
 	Status        IndexJobStatus `json:"status"`

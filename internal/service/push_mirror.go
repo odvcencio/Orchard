@@ -171,7 +171,7 @@ func (s *PushMirrorService) SyncRepoAsyncWithContext(parentCtx context.Context, 
 }
 
 func (s *PushMirrorService) syncOneLocked(ctx context.Context, owner, repo string, mirror *models.PushMirror) (gitinterop.PushMirrorStats, error) {
-	store, err := s.repoSvc.OpenStore(ctx, owner, repo)
+	store, err := s.repoSvc.OpenExistingStoreByID(ctx, mirror.RepoID)
 	if err != nil {
 		_ = s.db.UpdatePushMirrorSyncStatus(ctx, mirror.ID, "error", err.Error(), time.Now().UTC())
 		return gitinterop.PushMirrorStats{}, err

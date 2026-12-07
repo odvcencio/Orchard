@@ -238,7 +238,10 @@ func PushMirrorToRemote(
 
 	// Propagate local branch/tag deletions to remotes that support delete-refs
 	// so mirrors converge instead of keeping deleted branches/tags forever.
-	if remoteCaps["delete-refs"] {
+	// Guard against catastrophic mirror wipes if the local store appears
+	// completely empty (e.g. unmounted volume or storage fault) while remote
+	// still has refs.
+	if remoteCaps["delete-refs"] && len(localFullRefs) > 0 {
 		var remoteRefNames []string
 		for refName := range remoteRefs {
 			if (strings.HasPrefix(refName, "refs/heads/") || strings.HasPrefix(refName, "refs/tags/")) && !localFullRefs[refName] {

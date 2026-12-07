@@ -28,8 +28,12 @@ func NewOutboundHTTPClient(timeout time.Duration, allowPrivate bool) *http.Clien
 		Timeout:   15 * time.Second,
 		KeepAlive: 30 * time.Second,
 	}
+	var proxyFunc func(*http.Request) (*url.URL, error)
+	if allowPrivate {
+		proxyFunc = http.ProxyFromEnvironment
+	}
 	transport := &http.Transport{
-		Proxy:                 http.ProxyFromEnvironment,
+		Proxy:                 proxyFunc,
 		MaxIdleConns:          32,
 		IdleConnTimeout:       60 * time.Second,
 		TLSHandshakeTimeout:   10 * time.Second,

@@ -116,6 +116,10 @@ func (c *semanticIndexCache) put(key semanticCacheKey, index *vectorindex.Index,
 	if estBytes < 1024 {
 		estBytes = 1024
 	}
+	// Do not evict the entire cache for a single entry that exceeds the total budget.
+	if estBytes > semanticCacheMaxBytes {
+		return
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if prev, exists := c.entries[key]; exists {

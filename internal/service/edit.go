@@ -3,7 +3,9 @@ package service
 import (
 	"context"
 	"encoding/base64"
+	"errors"
 	"fmt"
+	"os"
 	"path"
 	"runtime"
 	"strings"
@@ -112,14 +114,29 @@ func (s *EditService) runCommitJob(jobID string, store *gotstore.RepoStore, req 
 	}()
 	s.jobStore.SetRunning(jobID, "writing blobs")
 
-	// Resolve current tree from branch head (if exists)
-	parentHash, _ := store.Refs.Get("heads/" + req.Branch)
+	// Resolve current tree from branch head (if exists). Never ignore I/O or
+	// object read errors so a transient fault cannot silently create a root
+	// commit that wipes the repository tree.
+	parentHash, refErr := store.Refs.Get("heads/" + req.Branch)
+	if refErr != nil {
+		if !errors.Is(refErr, os.ErrNotExist) && !strings.Contains(strings.ToLower(refErr.Error()), "no such file") {
+			s.jobStore.SetFailed(jobID, fmt.Sprintf("read branch ref %q: %v", req.Branch, refErr), "ref_error")
+			return
+		}
+		parentHash = ""
+	}
+	if req.ParentHash != "" && string(parentHash) != req.ParentHash {
+		s.jobStore.SetFailed(jobID, "branch has diverged", "conflict")
+		return
+	}
 	var parentTreeHash object.Hash
 	if parentHash != "" {
 		parentCommit, err := store.Objects.ReadCommit(parentHash)
-		if err == nil {
-			parentTreeHash = parentCommit.TreeHash
+		if err != nil {
+			s.jobStore.SetFailed(jobID, fmt.Sprintf("read parent commit %s: %v", parentHash, err), "commit_error")
+			return
 		}
+		parentTreeHash = parentCommit.TreeHash
 	}
 
 	// Fan-out: write blobs in parallel
@@ -211,13 +228,10 @@ func (s *EditService) runCommitJob(jobID string, store *gotstore.RepoStore, req 
 
 	s.jobStore.SetRunning(jobID, "updating ref")
 
-	// CAS ref update
+	// CAS ref update (expected-absent "" for brand new branch, expected parentHash otherwise).
 	refName := "heads/" + req.Branch
-	if parentHash != "" {
-		err = store.Refs.Update(refName, &parentHash, &commitHash)
-	} else {
-		err = store.Refs.Set(refName, commitHash)
-	}
+	expectedOld := parentHash
+	err = store.Refs.Update(refName, &expectedOld, &commitHash)
 	if err != nil {
 		s.jobStore.SetFailed(jobID, "branch has diverged", "conflict")
 		return
@@ -360,8 +374,14 @@ func (s *EditService) runBranchJob(jobID string, store *gotstore.RepoStore, req 
 
 	s.jobStore.SetRunning(jobID, "creating branch")
 
-	err = store.Refs.Set("heads/"+req.Name, sourceHash)
+	var expectedAbsent object.Hash
+	err = store.Refs.Update("heads/"+req.Name, &expectedAbsent, &sourceHash)
 	if err != nil {
+		var mismatch *gotstore.RefCASMismatchError
+		if errors.As(err, &mismatch) {
+			s.jobStore.SetFailed(jobID, fmt.Sprintf("branch %q already exists", req.Name), "conflict")
+			return
+		}
 		s.jobStore.SetFailed(jobID, fmt.Sprintf("create branch: %v", err), "branch_error")
 		return
 	}

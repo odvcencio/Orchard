@@ -106,10 +106,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 			OnRefsUpdated: func(ctx context.Context, _ int64, updates []grafthttp.RefUpdate) error {
 				owner, repo := ownerRepoFromCtx(ctx)
 				for _, u := range updates {
-					if u.New == "" {
-						continue
-					}
-					if h.indexCommit != nil {
+					if u.New != "" && h.indexCommit != nil {
 						if err := h.indexCommit(ctx, owner, repo, u.New); err != nil {
 							return fmt.Errorf("indexing ref %s: %w", u.Name, err)
 						}

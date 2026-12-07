@@ -27,22 +27,72 @@ var (
 
 var _ grafthttp.SidecarStore = (*RepoStore)(nil)
 
-// ListSidecars returns metadata for the verified sidecars in the pack directory.
+// ListSidecars returns metadata for the verified GTQV sidecars in the pack
+// directory, validating one file at a time so listing never retains all
+// sidecar payloads simultaneously in memory.
 func (rs *RepoStore) ListSidecars() ([]grafthttp.SidecarInfo, error) {
 	dir, err := rs.sidecarPackDir()
 	if err != nil {
 		return nil, err
 	}
-	sidecars, err := remote.ExportPackSidecars(dir)
+	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []grafthttp.SidecarInfo{}, nil
+		}
 		return nil, err
 	}
-	entries := make([]grafthttp.SidecarInfo, 0, len(sidecars))
-	for _, sidecar := range sidecars {
-		if !grafthttp.ValidSidecarName(sidecar.Name) {
-			return nil, fmt.Errorf("%w: invalid name %q", grafthttp.ErrInvalidSidecar, sidecar.Name)
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return []grafthttp.SidecarInfo{}, nil
 		}
-		entries = append(entries, grafthttp.SidecarInfo{Name: sidecar.Name, Size: int64(len(sidecar.Data))})
+		return nil, err
+	}
+	defer root.Close()
+
+	seenFolded := make(map[string]string, len(dirEntries))
+	entries := make([]grafthttp.SidecarInfo, 0, len(dirEntries))
+	for _, de := range dirEntries {
+		name := de.Name()
+		if !strings.HasSuffix(name, ".gtqv") || strings.HasPrefix(name, ".") {
+			continue
+		}
+		if !grafthttp.ValidSidecarName(name) {
+			return nil, fmt.Errorf("%w: invalid name %q", grafthttp.ErrInvalidSidecar, name)
+		}
+		folded := strings.ToLower(name)
+		if prev, dup := seenFolded[folded]; dup {
+			return nil, fmt.Errorf("%w: duplicate GTQV sidecar %q conflicts with %q", grafthttp.ErrInvalidSidecar, name, prev)
+		}
+		seenFolded[folded] = name
+
+		info, err := root.Lstat(name)
+		if err != nil {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return nil, err
+		}
+		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxStoredSidecarBytes {
+			return nil, fmt.Errorf("%w: invalid GTQV sidecar %q (size=%d)", grafthttp.ErrInvalidSidecar, name, info.Size())
+		}
+		file, err := root.Open(name)
+		if err != nil {
+			return nil, err
+		}
+		data, readErr := io.ReadAll(io.LimitReader(file, maxStoredSidecarBytes+1))
+		_ = file.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		if int64(len(data)) > maxStoredSidecarBytes {
+			return nil, fmt.Errorf("%w: GTQV sidecar %q exceeds %d bytes", grafthttp.ErrInvalidSidecar, name, maxStoredSidecarBytes)
+		}
+		if err := remote.VerifyPackSidecar(remote.PackSidecar{Name: name, Data: data}); err != nil {
+			return nil, fmt.Errorf("%w: %v", grafthttp.ErrInvalidSidecar, err)
+		}
+		entries = append(entries, grafthttp.SidecarInfo{Name: name, Size: int64(len(data))})
 	}
 	return entries, nil
 }

@@ -125,7 +125,11 @@ func (s *SSHServer) Close() error {
 	return s.listener.Close()
 }
 
-const sshHandshakeTimeout = 30 * time.Second
+const (
+	sshHandshakeTimeout = 30 * time.Second
+	sshIdleTimeout      = 5 * time.Minute
+	sshTransferTimeout  = 30 * time.Minute
+)
 
 func (s *SSHServer) handleConn(conn net.Conn) {
 	defer conn.Close()
@@ -135,7 +139,9 @@ func (s *SSHServer) handleConn(conn net.Conn) {
 	if err != nil {
 		return
 	}
-	_ = conn.SetDeadline(time.Time{})
+	// Bound authenticated sessions so idle or slow-loris SSH clients cannot pin
+	// goroutines and file descriptors indefinitely.
+	_ = conn.SetDeadline(time.Now().Add(sshTransferTimeout))
 	defer sshConn.Close()
 
 	go ssh.DiscardRequests(reqs)
@@ -149,36 +155,48 @@ func (s *SSHServer) handleConn(conn net.Conn) {
 		if err != nil {
 			continue
 		}
-		go s.handleSession(sshConn, ch, reqs)
+		go s.handleSession(sshConn, conn, ch, reqs)
 	}
 }
 
-func (s *SSHServer) handleSession(conn *ssh.ServerConn, ch ssh.Channel, reqs <-chan *ssh.Request) {
+func (s *SSHServer) handleSession(conn *ssh.ServerConn, rawConn net.Conn, ch ssh.Channel, reqs <-chan *ssh.Request) {
 	defer ch.Close()
 
-	for req := range reqs {
-		switch req.Type {
-		case "exec":
-			var payload struct {
-				Command string
-			}
-			if err := ssh.Unmarshal(req.Payload, &payload); err != nil {
-				_ = req.Reply(false, nil)
-				s.writeExit(ch, 255)
+	idleTimer := time.NewTimer(sshIdleTimeout)
+	defer idleTimer.Stop()
+
+	for {
+		select {
+		case <-idleTimer.C:
+			_ = rawConn.SetDeadline(time.Now())
+			return
+		case req, ok := <-reqs:
+			if !ok {
+				s.writeExit(ch, 0)
 				return
 			}
-			_ = req.Reply(true, nil)
-			status := s.runExec(conn, ch, payload.Command)
-			s.writeExit(ch, status)
-			return
-		case "env":
-			_ = req.Reply(true, nil)
-		default:
-			_ = req.Reply(false, nil)
+			switch req.Type {
+			case "exec":
+				idleTimer.Stop()
+				var payload struct {
+					Command string
+				}
+				if err := ssh.Unmarshal(req.Payload, &payload); err != nil {
+					_ = req.Reply(false, nil)
+					s.writeExit(ch, 255)
+					return
+				}
+				_ = req.Reply(true, nil)
+				status := s.runExec(conn, ch, payload.Command)
+				s.writeExit(ch, status)
+				return
+			case "env":
+				_ = req.Reply(true, nil)
+			default:
+				_ = req.Reply(false, nil)
+			}
 		}
 	}
-
-	s.writeExit(ch, 0)
 }
 
 func (s *SSHServer) runExec(conn *ssh.ServerConn, ch ssh.Channel, command string) uint32 {

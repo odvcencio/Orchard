@@ -135,15 +135,23 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	// Snapshot the source and target commits once so every merge-gate check and
 	// the subsequent Merge() execution evaluate the exact same commit pair.
 	var srcHash, tgtHash object.Hash
+	var snapshotErr error
 	if pr != nil {
-		if store, openErr := s.repoSvc.OpenStoreByID(ctx, repoID); openErr == nil && store != nil {
+		store, openErr := s.repoSvc.OpenStoreByID(ctx, repoID)
+		if openErr != nil {
+			snapshotErr = openErr
+		} else if store != nil {
 			if h, err := store.Refs.Get("heads/" + pr.SourceBranch); err == nil {
 				srcHash = h
 				result.SourceCommit = string(h)
+			} else if !errors.Is(err, os.ErrNotExist) && !strings.Contains(strings.ToLower(err.Error()), "no such file") {
+				snapshotErr = err
 			}
 			if h, err := store.Refs.Get("heads/" + pr.TargetBranch); err == nil {
 				tgtHash = h
 				result.TargetCommit = string(h)
+			} else if !errors.Is(err, os.ErrNotExist) && !strings.Contains(strings.ToLower(err.Error()), "no such file") {
+				snapshotErr = err
 			}
 		}
 	}
@@ -158,6 +166,11 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	if !rule.Enabled {
 		return result, nil
 	}
+	if snapshotErr != nil {
+		result.Allowed = false
+		result.Reasons = append(result.Reasons, fmt.Sprintf("unable to resolve branch snapshot: %v", snapshotErr))
+		return result, nil
+	}
 
 	var reviews []models.PRReview
 	if rule.RequireApprovals || rule.RequireEntityOwnerApproval {
@@ -168,7 +181,7 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	}
 
 	if rule.RequireApprovals {
-		approvals, hasChangesRequested := evaluateApprovals(reviews, pr.AuthorID)
+		approvals, hasChangesRequested := evaluateApprovals(reviews, pr.AuthorID, string(srcHash))
 		if hasChangesRequested {
 			result.Reasons = append(result.Reasons, "changes requested review is blocking merge")
 		}
@@ -217,7 +230,7 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 		if err != nil {
 			return nil, fmt.Errorf("list check runs: %w", err)
 		}
-		missing := evaluateRequiredChecks(rule.RequiredChecks, runs)
+		missing := evaluateRequiredChecks(rule.RequiredChecks, runs, string(srcHash))
 		for _, reason := range missing {
 			result.Reasons = append(result.Reasons, reason)
 		}
@@ -254,7 +267,7 @@ func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int
 	}
 
 	approvedUsers := make(map[string]bool, len(reviews))
-	for authorID, review := range latestReviewsByAuthor(reviews) {
+	for authorID, review := range latestReviewsByAuthor(reviews, string(srcHash)) {
 		if authorID == pr.AuthorID {
 			continue
 		}
@@ -943,9 +956,13 @@ func normalizeStatus(status string) string {
 	}
 }
 
-func latestReviewsByAuthor(reviews []models.PRReview) map[int64]models.PRReview {
+func latestReviewsByAuthor(reviews []models.PRReview, headCommit string) map[int64]models.PRReview {
+	headCommit = strings.TrimSpace(headCommit)
 	latestByAuthor := make(map[int64]models.PRReview, len(reviews))
 	for _, r := range reviews {
+		if headCommit != "" && strings.TrimSpace(r.CommitHash) != "" && strings.TrimSpace(r.CommitHash) != headCommit {
+			continue
+		}
 		prev, exists := latestByAuthor[r.AuthorID]
 		if !exists || r.CreatedAt.After(prev.CreatedAt) {
 			latestByAuthor[r.AuthorID] = r
@@ -954,8 +971,8 @@ func latestReviewsByAuthor(reviews []models.PRReview) map[int64]models.PRReview 
 	return latestByAuthor
 }
 
-func evaluateApprovals(reviews []models.PRReview, prAuthorID int64) (approvals int, hasChangesRequested bool) {
-	for authorID, review := range latestReviewsByAuthor(reviews) {
+func evaluateApprovals(reviews []models.PRReview, prAuthorID int64, headCommit string) (approvals int, hasChangesRequested bool) {
+	for authorID, review := range latestReviewsByAuthor(reviews, headCommit) {
 		if authorID == prAuthorID {
 			continue
 		}
@@ -972,13 +989,17 @@ func evaluateApprovals(reviews []models.PRReview, prAuthorID int64) (approvals i
 	return approvals, hasChangesRequested
 }
 
-func evaluateRequiredChecks(required []string, runs []models.PRCheckRun) []string {
+func evaluateRequiredChecks(required []string, runs []models.PRCheckRun, headCommit string) []string {
 	if len(required) == 0 {
 		return nil
 	}
+	headCommit = strings.TrimSpace(headCommit)
 
 	latestByName := make(map[string]models.PRCheckRun, len(runs))
 	for _, run := range runs {
+		if headCommit != "" && strings.TrimSpace(run.HeadCommit) != "" && strings.TrimSpace(run.HeadCommit) != headCommit {
+			continue
+		}
 		if _, exists := latestByName[run.Name]; !exists {
 			latestByName[run.Name] = run
 		}

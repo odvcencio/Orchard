@@ -102,6 +102,14 @@ func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]
 		}
 	}
 
+	type pendingRefDelta struct {
+		index       uint32
+		offset      int64
+		baseHashHex string
+		deltaData   []byte
+	}
+	var deferredRefDeltas []pendingRefDelta
+
 	for i := uint32(0); i < numObjects; i++ {
 		offset := int64(len(all)-20) - int64(buf.Len())
 		objType, size, err := readPackfileObjHeader(buf)
@@ -176,11 +184,21 @@ func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]
 					return nil, fmt.Errorf("object %d: resolve ref-delta base %s: %w", i, baseHashHex, err)
 				}
 				if ok {
+					if actual := gitHashRaw(resolvedBase.Type, resolvedBase.Data); actual != baseHashHex {
+						return nil, fmt.Errorf("object %d: external ref-delta base hash mismatch (want %s, got %s)", i, baseHashHex, actual)
+					}
 					base = &resolvedBase
 				}
 			}
 			if base == nil {
-				return nil, fmt.Errorf("object %d: ref-delta base %s not found", i, baseHashHex)
+				// Base may appear later in the packfile (forward REF_DELTA); defer resolution.
+				deferredRefDeltas = append(deferredRefDeltas, pendingRefDelta{
+					index:       i,
+					offset:      offset,
+					baseHashHex: baseHashHex,
+					deltaData:   deltaData,
+				})
+				continue
 			}
 			resolved, err := applyDeltaBounded(base.Data, deltaData, maxPackTotalInflatedBytes-totalInflated)
 			if err != nil {
@@ -192,6 +210,35 @@ func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]
 		default:
 			return nil, fmt.Errorf("object %d: unknown type %d", i, objType)
 		}
+	}
+
+	// Resolve forward-referenced REF_DELTA entries iteratively.
+	const maxForwardDeltaPasses = 64
+	for pass := 0; len(deferredRefDeltas) > 0 && pass < maxForwardDeltaPasses; pass++ {
+		progress := false
+		next := make([]pendingRefDelta, 0, len(deferredRefDeltas))
+		for _, item := range deferredRefDeltas {
+			baseIdx, ok := objectsByHash[item.baseHashHex]
+			if !ok {
+				next = append(next, item)
+				continue
+			}
+			base := objects[baseIdx]
+			resolved, err := applyDeltaBounded(base.Data, item.deltaData, maxPackTotalInflatedBytes-totalInflated)
+			if err != nil {
+				return nil, fmt.Errorf("object %d: apply forward ref-delta: %w", item.index, err)
+			}
+			totalInflated += int64(len(resolved))
+			recordObject(item.offset, PackfileObject{Type: base.Type, Data: resolved})
+			progress = true
+		}
+		if !progress {
+			return nil, fmt.Errorf("object %d: ref-delta base %s not found", next[0].index, next[0].baseHashHex)
+		}
+		deferredRefDeltas = next
+	}
+	if len(deferredRefDeltas) > 0 {
+		return nil, fmt.Errorf("object %d: ref-delta chain exceeded depth limit (%d)", deferredRefDeltas[0].index, maxForwardDeltaPasses)
 	}
 
 	return objects, nil

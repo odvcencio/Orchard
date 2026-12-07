@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/orchard/internal/auth"
+	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/gosxui"
 	"github.com/odvcencio/orchard/internal/models"
 )
@@ -50,11 +51,14 @@ type oauthProviderConfig struct {
 
 type oauthStatePayload struct {
 	Provider     string `json:"p"`
+	Issuer       string `json:"i,omitempty"`
 	Nonce        string `json:"n"`
 	CodeVerifier string `json:"v"`
 	ReturnTo     string `json:"r"`
 	Mode         string `json:"m"` // "login" or "link"
 	UserID       int64  `json:"u,omitempty"`
+	SessionID    string `json:"s,omitempty"`
+	TenantID     string `json:"t,omitempty"`
 	ExpiresAt    int64  `json:"e"`
 }
 
@@ -69,7 +73,32 @@ var (
 	fallbackOAuthSecretOnce sync.Once
 	fallbackOAuthSecret     []byte
 	oauthUsernameCleanRe    = regexp.MustCompile(`[^a-zA-Z0-9_-]+`)
+	oauthNonceMu            sync.Mutex
+	consumedOAuthNonces     = make(map[string]int64)
 )
+
+func consumeOAuthNonce(nonce string, expiresAt int64) bool {
+	now := time.Now().Unix()
+	oauthNonceMu.Lock()
+	defer oauthNonceMu.Unlock()
+	for k, exp := range consumedOAuthNonces {
+		if exp < now {
+			delete(consumedOAuthNonces, k)
+		}
+	}
+	if _, used := consumedOAuthNonces[nonce]; used {
+		return false
+	}
+	consumedOAuthNonces[nonce] = expiresAt
+	return true
+}
+
+func oauthIdentityProviderKey(providerID string, p *oauthProviderConfig) string {
+	if providerID == "oidc" && p != nil && strings.TrimSpace(p.Issuer) != "" {
+		return "oidc:" + strings.TrimRight(strings.TrimSpace(p.Issuer), "/")
+	}
+	return providerID
+}
 
 func (s *Server) oauthSigningKey() []byte {
 	if secret := strings.TrimSpace(os.Getenv("ORCHARD_OAUTH_STATE_SECRET")); secret != "" {
@@ -309,14 +338,20 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 
 	mode := "login"
 	var linkUserID int64
+	var linkSessionID string
 	if strings.EqualFold(strings.TrimSpace(r.URL.Query().Get("mode")), "link") {
 		claims := auth.GetClaims(r.Context())
-		if claims == nil || claims.UserID <= 0 {
+		if claims != nil && claims.IsAgent() {
+			jsonError(w, "agent tokens cannot link OAuth identities", http.StatusForbidden)
+			return
+		}
+		if claims == nil || claims.UserID <= 0 || strings.TrimSpace(claims.SessionID) == "" {
 			http.Redirect(w, r, "/login?returnTo=/settings", http.StatusFound)
 			return
 		}
 		mode = "link"
 		linkUserID = claims.UserID
+		linkSessionID = claims.SessionID
 	}
 
 	nonce, err := randomToken(24)
@@ -332,13 +367,17 @@ func (s *Server) handleOAuthStart(w http.ResponseWriter, r *http.Request) {
 	challengeSum := sha256.Sum256([]byte(verifier))
 	codeChallenge := base64.RawURLEncoding.EncodeToString(challengeSum[:])
 
+	tenantID, _ := database.TenantIDFromContext(r.Context())
 	stateObj := oauthStatePayload{
 		Provider:     providerID,
+		Issuer:       oauthIdentityProviderKey(providerID, p),
 		Nonce:        nonce,
 		CodeVerifier: verifier,
 		ReturnTo:     sanitizeReturnTo(r.URL.Query().Get("returnTo")),
 		Mode:         mode,
 		UserID:       linkUserID,
+		SessionID:    linkSessionID,
+		TenantID:     tenantID,
 		ExpiresAt:    time.Now().Add(oauthStateTTL).UTC().Unix(),
 	}
 	signedState, err := s.signOAuthPayload(stateObj)
@@ -427,6 +466,32 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		redirectErr("OAuth state mismatch or expired")
 		return
 	}
+	identityProvider := oauthIdentityProviderKey(providerID, p)
+	reqTenantID, _ := database.TenantIDFromContext(r.Context())
+	if stateObj.Issuer != "" && stateObj.Issuer != identityProvider {
+		redirectErr("OAuth issuer mismatch")
+		return
+	}
+	if stateObj.TenantID != reqTenantID {
+		redirectErr("OAuth tenant mismatch")
+		return
+	}
+	if !consumeOAuthNonce(stateObj.Nonce, stateObj.ExpiresAt) {
+		redirectErr("OAuth state already used")
+		return
+	}
+
+	// Verify live human session BEFORE exchanging tokens when linking an identity.
+	if stateObj.Mode == "link" {
+		claims := auth.GetClaims(r.Context())
+		if claims == nil || claims.IsAgent() || claims.UserID <= 0 ||
+			claims.UserID != stateObj.UserID ||
+			strings.TrimSpace(stateObj.SessionID) == "" ||
+			claims.SessionID != stateObj.SessionID {
+			http.Redirect(w, r, "/settings?oauth_error="+url.QueryEscape("Your sign-in session changed — please try linking again"), http.StatusFound)
+			return
+		}
+	}
 
 	httpClient := &http.Client{Timeout: 15 * time.Second}
 	_, tokenEndpoint, userInfoEndpoint, err := p.resolveEndpoints(r.Context(), httpClient)
@@ -451,10 +516,6 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
-	identityProvider := providerID
-	if providerID == "oidc" && strings.TrimSpace(p.Issuer) != "" {
-		identityProvider = "oidc:" + strings.TrimRight(strings.TrimSpace(p.Issuer), "/")
-	}
 
 	// Explicit link mode from /settings
 	if stateObj.Mode == "link" && stateObj.UserID > 0 {
@@ -500,6 +561,14 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		emailNorm := strings.TrimSpace(strings.ToLower(info.Email))
 		if emailNorm != "" && info.EmailVerified {
 			if existing, err := s.db.GetUserByEmail(ctx, emailNorm); err == nil && existing != nil {
+				// Prevent silent OAuth account takeover onto an unverified account or
+				// an account that already has password/passkey credentials: require the
+				// user to sign in and explicitly link the OAuth provider in /settings.
+				hasPasskey, _ := s.db.HasWebAuthnCredential(ctx, existing.ID)
+				if !existing.EmailVerified || strings.TrimSpace(existing.PasswordHash) != "" || hasPasskey {
+					redirectErr("An account with that email already exists — sign in and link " + p.Name + " from Settings")
+					return
+				}
 				user = existing
 			}
 		}

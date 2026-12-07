@@ -2,11 +2,13 @@ package api
 
 import (
 	"crypto/rand"
+	"crypto/tls"
 	"encoding/hex"
 	"log/slog"
 	"math"
 	"net"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"sync"
@@ -343,6 +345,18 @@ func (r clientIPResolver) auditIP(req *http.Request) string {
 	return r.clientIPFromRequest(req)
 }
 
+func apiRouteBodyLimit(path string) int64 {
+	// Release asset uploads allow up to 512 MiB (enforced again by release_handlers.go).
+	if strings.Contains(path, "/releases/") && strings.HasSuffix(path, "/assets") {
+		return 512 << 20
+	}
+	// Web commits allow up to 50 MiB (enforced again by edit_handlers.go).
+	if strings.HasSuffix(path, "/commits") {
+		return 50 << 20
+	}
+	return maxAPIBodyBytes
+}
+
 func requestBodyLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/v1/") {
@@ -355,13 +369,72 @@ func requestBodyLimitMiddleware(next http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 			return
 		}
-		if r.ContentLength > maxAPIBodyBytes {
+		limit := apiRouteBodyLimit(r.URL.Path)
+		if r.ContentLength > limit {
 			http.Error(w, `{"error":"request body too large"}`, http.StatusRequestEntityTooLarge)
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
+		r.Body = http.MaxBytesReader(w, r.Body, limit)
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) csrfOriginMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete:
+		default:
+			next.ServeHTTP(w, r)
+			return
+		}
+		// Only guard cookie-authenticated browser mutations (skip bearer/basic API clients).
+		if strings.TrimSpace(r.Header.Get("Authorization")) != "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		sessionCookie, err := r.Cookie("orchard_session")
+		if err != nil || strings.TrimSpace(sessionCookie.Value) == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if fetchSite := strings.ToLower(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site"))); fetchSite == "cross-site" {
+			jsonError(w, "cross-site request blocked", http.StatusForbidden)
+			return
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+			if !s.isAllowedSameOrigin(r, origin) {
+				jsonError(w, "cross-origin request blocked", http.StatusForbidden)
+				return
+			}
+		} else if referer := strings.TrimSpace(r.Header.Get("Referer")); referer != "" {
+			if refURL, err := url.Parse(referer); err == nil && refURL.Scheme != "" && refURL.Host != "" {
+				if !s.isAllowedSameOrigin(r, refURL.Scheme+"://"+refURL.Host) {
+					jsonError(w, "cross-origin request blocked", http.StatusForbidden)
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) isAllowedSameOrigin(r *http.Request, origin string) bool {
+	originURL, err := url.Parse(origin)
+	if err != nil || originURL.Host == "" {
+		return false
+	}
+	if r.Host != "" && strings.EqualFold(originURL.Host, r.Host) {
+		return true
+	}
+	if baseURL, err := url.Parse(s.baseURL); err == nil && baseURL.Host != "" && strings.EqualFold(originURL.Host, baseURL.Host) {
+		return true
+	}
+	for _, allowed := range s.corsAllowedOrigins {
+		if strings.EqualFold(strings.TrimRight(strings.TrimSpace(allowed), "/"), strings.TrimRight(origin, "/")) {
+			return true
+		}
+	}
+	return false
 }
 
 func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
@@ -388,7 +461,7 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("X-XSS-Protection", "1; mode=block")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		if s.tlsEnabled || r.TLS != nil {
+		if r.TLS != nil && r.TLS.CurveID == tls.X25519MLKEM768 {
 			w.Header().Set("X-Orchard-PQC-KEM", "X25519MLKEM768")
 		}
 		w.Header().Set("X-Orchard-PQC-Sig", "hybrid-ed25519-mldsa65")

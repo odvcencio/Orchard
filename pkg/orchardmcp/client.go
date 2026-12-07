@@ -54,20 +54,59 @@ func NewHTTPClient(baseURL, token string) *Client {
 	}
 }
 
-// graftConfig mirrors the relevant fields of ~/.graftconfig.
+// graftConfig mirrors the relevant fields of ~/.graftconfig, supporting both
+// Graft's canonical snake_case schema and legacy PascalCase keys.
 type graftConfig struct {
-	OrchardURL      string                    `json:"OrchardURL"`
-	Token           string                    `json:"Token"`
-	OrchardProfiles map[string]orchardProfile `json:"OrchardProfiles"`
+	OrchardURL            string                    `json:"orchard_url"`
+	Token                 string                    `json:"token"`
+	OrchardProfiles       map[string]orchardProfile `json:"orchard_profiles"`
+	LegacyOrchardURL      string                    `json:"OrchardURL"`
+	LegacyToken           string                    `json:"Token"`
+	LegacyOrchardProfiles map[string]orchardProfile `json:"OrchardProfiles"`
 }
 
 type orchardProfile struct {
-	Token string `json:"Token"`
+	Token       string `json:"token"`
+	LegacyToken string `json:"Token"`
+}
+
+func (p orchardProfile) effectiveToken() string {
+	if strings.TrimSpace(p.Token) != "" {
+		return strings.TrimSpace(p.Token)
+	}
+	return strings.TrimSpace(p.LegacyToken)
+}
+
+func (c *graftConfig) effectiveOrchardURL() string {
+	if strings.TrimSpace(c.OrchardURL) != "" {
+		return strings.TrimSpace(c.OrchardURL)
+	}
+	return strings.TrimSpace(c.LegacyOrchardURL)
+}
+
+func (c *graftConfig) effectiveToken() string {
+	if strings.TrimSpace(c.Token) != "" {
+		return strings.TrimSpace(c.Token)
+	}
+	return strings.TrimSpace(c.LegacyToken)
+}
+
+func (c *graftConfig) lookupProfileToken(targetOrigin string) string {
+	for _, profiles := range []map[string]orchardProfile{c.OrchardProfiles, c.LegacyOrchardProfiles} {
+		for hostKey, prof := range profiles {
+			if normalizeOrigin(hostKey) == targetOrigin {
+				if tok := prof.effectiveToken(); tok != "" {
+					return tok
+				}
+			}
+		}
+	}
+	return ""
 }
 
 func resolveAuth() (string, string, error) {
-	baseURL := os.Getenv("ORCHARD_URL")
-	token := os.Getenv("ORCHARD_TOKEN")
+	baseURL := strings.TrimSpace(os.Getenv("ORCHARD_URL"))
+	token := strings.TrimSpace(os.Getenv("ORCHARD_TOKEN"))
 	if baseURL != "" && token != "" {
 		return baseURL, token, nil
 	}
@@ -80,19 +119,21 @@ func resolveAuth() (string, string, error) {
 		return baseURL, token, nil
 	}
 
+	cfgURL := cfg.effectiveOrchardURL()
 	if baseURL == "" {
-		baseURL = cfg.OrchardURL
+		baseURL = cfgURL
 		if baseURL == "" {
 			return "", "", fmt.Errorf("no Orchard URL configured; set ORCHARD_URL or run 'graft auth setup'")
 		}
 	}
 	if token == "" {
-		// Check host-specific profiles first, fall back to top-level token.
-		normalized := normalizeHost(baseURL)
-		if p, ok := cfg.OrchardProfiles[normalized]; ok && p.Token != "" {
-			token = p.Token
-		} else if cfg.Token != "" {
-			token = cfg.Token
+		targetOrigin := normalizeOrigin(baseURL)
+		// Check origin-bound profile first; only fall back to top-level token
+		// when ~/.graftconfig's orchard_url matches the exact target origin.
+		if profTok := cfg.lookupProfileToken(targetOrigin); profTok != "" {
+			token = profTok
+		} else if cfgURL != "" && normalizeOrigin(cfgURL) == targetOrigin {
+			token = cfg.effectiveToken()
 		}
 	}
 	if token == "" {
@@ -117,13 +158,32 @@ func loadGraftConfig() (*graftConfig, error) {
 	return &cfg, nil
 }
 
-func normalizeHost(rawURL string) string {
-	u := strings.TrimRight(rawURL, "/")
-	u = strings.ToLower(u)
+func normalizeOrigin(rawURL string) string {
+	u := strings.TrimSpace(rawURL)
+	if u == "" {
+		return ""
+	}
 	if !strings.Contains(u, "://") {
 		u = "https://" + u
 	}
-	return u
+	parsed, err := url.Parse(u)
+	if err != nil || parsed.Host == "" {
+		return strings.ToLower(strings.TrimRight(u, "/"))
+	}
+	scheme := strings.ToLower(parsed.Scheme)
+	host := strings.ToLower(parsed.Hostname())
+	port := parsed.Port()
+	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
+		port = ""
+	}
+	if port != "" {
+		return scheme + "://" + host + ":" + port
+	}
+	return scheme + "://" + host
+}
+
+func normalizeHost(rawURL string) string {
+	return normalizeOrigin(rawURL)
 }
 
 func (c *Client) get(ctx context.Context, path string, params url.Values) (json.RawMessage, error) {

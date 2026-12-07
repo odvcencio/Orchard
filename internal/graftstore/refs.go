@@ -87,11 +87,15 @@ func (r *Refs) resolvePrefixPath(prefix string) (string, error) {
 
 // Get returns the commit hash for a reference (e.g. "heads/main").
 func (r *Refs) Get(name string) (object.Hash, error) {
-	path, err := r.resolveRefPath(name)
-	if err != nil {
+	if _, err := r.resolveRefPath(name); err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(path)
+	root, err := os.OpenRoot(r.dir)
+	if err != nil {
+		return "", fmt.Errorf("ref %s: %w", name, err)
+	}
+	defer root.Close()
+	data, err := root.ReadFile(filepath.FromSlash(name))
 	if err != nil {
 		return "", fmt.Errorf("ref %s: %w", name, err)
 	}
@@ -107,43 +111,54 @@ func (r *Refs) Set(name string, h object.Hash) error {
 // If expectedOld is non-nil and doesn't match the current value, returns RefCASMismatchError.
 // If newHash is nil or empty, the ref is deleted.
 func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Hash) error {
-	path, err := r.resolveRefPath(name)
+	if _, err := r.resolveRefPath(name); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(r.dir, 0o755); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(r.dir)
 	if err != nil {
-		return err
+		return fmt.Errorf("open refs root: %w", err)
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
-		return err
+	defer root.Close()
+
+	osRel := filepath.FromSlash(name)
+	if dir := filepath.Dir(osRel); dir != "." && dir != "" {
+		if err := root.MkdirAll(dir, 0o755); err != nil {
+			return err
+		}
 	}
-	lockPath := path + ".lock"
-	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	lockRel := osRel + ".lock"
+	f, err := root.OpenFile(lockRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
 		// Check if the existing lock file is stale (older than 5 minutes).
-		info, statErr := os.Stat(lockPath)
+		info, statErr := root.Stat(lockRel)
 		if statErr != nil {
-			return fmt.Errorf("acquire ref lock %s: %w", lockPath, err)
+			return fmt.Errorf("acquire ref lock %s: %w", lockRel, err)
 		}
 		if time.Since(info.ModTime()) < 5*time.Minute {
-			return fmt.Errorf("acquire ref lock %s: %w", lockPath, err)
+			return fmt.Errorf("acquire ref lock %s: %w", lockRel, err)
 		}
-		log.Printf("WARNING: breaking stale ref lock %s (last modified %s)", lockPath, info.ModTime())
-		if removeErr := os.Remove(lockPath); removeErr != nil {
-			return fmt.Errorf("remove stale ref lock %s: %w", lockPath, removeErr)
+		log.Printf("WARNING: breaking stale ref lock %s (last modified %s)", lockRel, info.ModTime())
+		if removeErr := root.Remove(lockRel); removeErr != nil {
+			return fmt.Errorf("remove stale ref lock %s: %w", lockRel, removeErr)
 		}
 		// Retry once after removing the stale lock.
-		f, err = os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		f, err = root.OpenFile(lockRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 		if err != nil {
-			return fmt.Errorf("acquire ref lock %s after stale removal: %w", lockPath, err)
+			return fmt.Errorf("acquire ref lock %s after stale removal: %w", lockRel, err)
 		}
 	}
 	current, err := r.getNoErrNotExist(name)
 	if err != nil {
 		f.Close()
-		os.Remove(lockPath)
+		_ = root.Remove(lockRel)
 		return err
 	}
 	if expectedOld != nil && current != *expectedOld {
 		f.Close()
-		os.Remove(lockPath)
+		_ = root.Remove(lockRel)
 		return &RefCASMismatchError{
 			Name:     name,
 			Expected: *expectedOld,
@@ -151,32 +166,32 @@ func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Has
 		}
 	}
 	if newHash == nil || *newHash == "" {
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := root.Remove(osRel); err != nil && !os.IsNotExist(err) {
 			f.Close()
-			os.Remove(lockPath)
+			_ = root.Remove(lockRel)
 			return fmt.Errorf("delete ref %s: %w", name, err)
 		}
 		if err := f.Close(); err != nil {
-			os.Remove(lockPath)
-			return fmt.Errorf("close ref lock %s: %w", lockPath, err)
+			_ = root.Remove(lockRel)
+			return fmt.Errorf("close ref lock %s: %w", lockRel, err)
 		}
-		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("remove ref lock %s: %w", lockPath, err)
+		if err := root.Remove(lockRel); err != nil && !os.IsNotExist(err) {
+			return fmt.Errorf("remove ref lock %s: %w", lockRel, err)
 		}
 		return nil
 	}
 	if _, err := f.WriteString(string(*newHash) + "\n"); err != nil {
 		f.Close()
-		os.Remove(lockPath)
-		return fmt.Errorf("write ref lock %s: %w", lockPath, err)
+		_ = root.Remove(lockRel)
+		return fmt.Errorf("write ref lock %s: %w", lockRel, err)
 	}
 	if err := f.Close(); err != nil {
-		os.Remove(lockPath)
-		return fmt.Errorf("close ref lock %s: %w", lockPath, err)
+		_ = root.Remove(lockRel)
+		return fmt.Errorf("close ref lock %s: %w", lockRel, err)
 	}
-	if err := os.Rename(lockPath, path); err != nil {
-		os.Remove(lockPath)
-		return fmt.Errorf("rename ref lock %s: %w", lockPath, err)
+	if err := root.Rename(lockRel, osRel); err != nil {
+		_ = root.Remove(lockRel)
+		return fmt.Errorf("rename ref lock %s: %w", lockRel, err)
 	}
 	return nil
 }
@@ -211,7 +226,10 @@ func (r *Refs) List(prefix string) (map[string]object.Hash, error) {
 		name := strings.ReplaceAll(rel, string(filepath.Separator), "/")
 		h, err := r.Get(name)
 		if err != nil {
-			return nil
+			if os.IsNotExist(err) || strings.Contains(strings.ToLower(err.Error()), "no such file") {
+				return nil
+			}
+			return err
 		}
 		refs[name] = h
 		return nil

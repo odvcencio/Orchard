@@ -3,6 +3,7 @@ package grafthttp
 import (
 	"bytes"
 	"context"
+	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/odvcencio/graft/pkg/object"
@@ -112,8 +114,9 @@ type Hooks struct {
 
 // Handler implements the Graft HTTP protocol endpoints.
 type Handler struct {
-	store Store
-	hooks Hooks
+	store         Store
+	hooks         Hooks
+	refBatchLocks [64]sync.Mutex
 }
 
 // NewHandler constructs a Handler.  store must not be nil; hooks fields are all optional.
@@ -506,7 +509,11 @@ func (h *Handler) handlePushObjects(w http.ResponseWriter, r *http.Request) {
 		}
 
 		if strings.Contains(r.Header.Get("Content-Encoding"), "zstd") {
-			dec, err := zstd.NewReader(nil)
+			const maxPackInflatedBytes = maxPushBodyBytes * 2
+			dec, err := zstd.NewReader(nil,
+				zstd.WithDecoderMaxMemory(uint64(maxPackInflatedBytes)),
+				zstd.WithDecoderMaxWindow(32<<20),
+			)
 			if err != nil {
 				http.Error(w, "zstd init: "+err.Error(), http.StatusInternalServerError)
 				return
@@ -515,6 +522,19 @@ func (h *Handler) handlePushObjects(w http.ResponseWriter, r *http.Request) {
 			dec.Close()
 			if err != nil {
 				http.Error(w, "decompress: "+err.Error(), http.StatusBadRequest)
+				return
+			}
+			if int64(len(body)) > maxPackInflatedBytes {
+				writeJSONError(w, "payload_too_large", "decompressed pack exceeds limit", "", http.StatusRequestEntityTooLarge)
+				return
+			}
+		}
+
+		// Pre-check pack entry count from header before ReadPack allocates/inflates.
+		if len(body) >= 12 && string(body[:4]) == "PACK" {
+			numObjs := binary.BigEndian.Uint32(body[8:12])
+			if int(numObjs) > maxPushObjectCount {
+				writeJSONError(w, "payload_too_large", "too many objects in push", "", http.StatusRequestEntityTooLarge)
 				return
 			}
 		}
@@ -548,9 +568,25 @@ func (h *Handler) handlePushObjects(w http.ResponseWriter, r *http.Request) {
 		for _, entry := range resolved {
 			objType := packTypeToObjectType(entry.Type)
 			hash := object.HashObject(objType, entry.Data)
-			if override, ok := typeOverrides[hash]; ok {
-				objType = override
-				hash = object.HashObject(objType, entry.Data)
+			// Graft encodes entity and entity-list objects as pack blobs and keys
+			// trailer overrides by the entity/entitylist-typed SHA-256 hash.
+			matchedOverride := false
+			if entry.Type == object.PackBlob && len(typeOverrides) > 0 {
+				for _, candidate := range []object.ObjectType{object.TypeEntity, object.TypeEntityList} {
+					candidateHash := object.HashObject(candidate, entry.Data)
+					if override, ok := typeOverrides[candidateHash]; ok && override == candidate {
+						objType = candidate
+						hash = candidateHash
+						matchedOverride = true
+						break
+					}
+				}
+			}
+			if !matchedOverride {
+				if override, ok := typeOverrides[hash]; ok {
+					objType = override
+					hash = object.HashObject(objType, entry.Data)
+				}
 			}
 			if len(entry.Data) > maxPushObjectBytes {
 				http.Error(w, fmt.Sprintf("object exceeds %d-byte limit", maxPushObjectBytes), http.StatusRequestEntityTooLarge)
@@ -692,6 +728,12 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 		refTargets[u.Name] = target
 	}
 
+	// Serialize multi-ref updates per repository so concurrent batches cannot
+	// interleave and leave partially-applied ref states.
+	batchLock := &h.refBatchLocks[uint64(repoID)%uint64(len(h.refBatchLocks))]
+	batchLock.Lock()
+	defer batchLock.Unlock()
+
 	// Pre-flight validation across every update in the batch before mutating any
 	// ref so policy or stale-CAS errors never leave earlier refs partially applied.
 	type preparedUpdate struct {
@@ -732,6 +774,18 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 
 	applied := make(map[string]string, len(prepared))
 	var appliedUpdates []RefUpdate
+	rollbackApplied := func() {
+		for i := len(appliedUpdates) - 1; i >= 0; i-- {
+			prev := appliedUpdates[i]
+			expected := prev.New
+			if prev.Old == "" {
+				_ = refsStore.Update(prev.Name, &expected, nil)
+			} else {
+				restore := prev.Old
+				_ = refsStore.Update(prev.Name, &expected, &restore)
+			}
+		}
+	}
 	for _, pu := range prepared {
 		u := pu.item
 		var expectedOld *object.Hash
@@ -741,9 +795,7 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 		}
 		if u.New == nil || *u.New == "" {
 			if err := refsStore.Update(u.Name, expectedOld, nil); err != nil {
-				if h.hooks.OnRefsUpdated != nil && len(appliedUpdates) > 0 {
-					_ = h.hooks.OnRefsUpdated(r.Context(), repoID, appliedUpdates)
-				}
+				rollbackApplied()
 				var mismatch *RefCASMismatchError
 				if errors.As(err, &mismatch) {
 					expected := ""
@@ -762,9 +814,7 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 		}
 		target := pu.newHash
 		if err := refsStore.Update(u.Name, expectedOld, &target); err != nil {
-			if h.hooks.OnRefsUpdated != nil && len(appliedUpdates) > 0 {
-				_ = h.hooks.OnRefsUpdated(r.Context(), repoID, appliedUpdates)
-			}
+			rollbackApplied()
 			var mismatch *RefCASMismatchError
 			if errors.As(err, &mismatch) {
 				expected := ""
@@ -1049,6 +1099,34 @@ func validatePushedObject(
 func validateCommitClosure(store ObjectStore, root object.Hash) error {
 	seenCommits := make(map[object.Hash]struct{})
 	seenTrees := make(map[object.Hash]struct{})
+	seenEntityLists := make(map[object.Hash]struct{})
+
+	validateEntityList := func(listHash object.Hash) error {
+		if listHash == "" {
+			return nil
+		}
+		if _, ok := seenEntityLists[listHash]; ok {
+			return nil
+		}
+		seenEntityLists[listHash] = struct{}{}
+		objType, data, err := store.Read(listHash)
+		if err != nil {
+			return fmt.Errorf("missing entity list %s: %w", listHash, err)
+		}
+		if objType != object.TypeEntityList {
+			return fmt.Errorf("expected entitylist %s, got %s", listHash, objType)
+		}
+		el, err := object.UnmarshalEntityList(data)
+		if err != nil {
+			return fmt.Errorf("unmarshal entity list %s: %w", listHash, err)
+		}
+		for _, ref := range el.EntityRefs {
+			if ref == "" || !store.Has(ref) {
+				return fmt.Errorf("entity list %s missing entity %s", listHash, ref)
+			}
+		}
+		return nil
+	}
 
 	var walkTree func(hash object.Hash) error
 	walkTree = func(hash object.Hash) error {
@@ -1083,6 +1161,11 @@ func validateCommitClosure(store ObjectStore, root object.Hash) error {
 			}
 			if !store.Has(e.BlobHash) {
 				return fmt.Errorf("tree entry %q missing blob %s", e.Name, e.BlobHash)
+			}
+			if e.EntityListHash != "" {
+				if err := validateEntityList(e.EntityListHash); err != nil {
+					return fmt.Errorf("tree entry %q: %w", e.Name, err)
+				}
 			}
 		}
 		return nil

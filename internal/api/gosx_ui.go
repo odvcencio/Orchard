@@ -46,7 +46,7 @@ func (s *Server) buildGoSXUIHandler() http.Handler {
 		},
 		CurrentUser: func(r *http.Request) *models.User {
 			claims := auth.GetClaims(r.Context())
-			if claims == nil || claims.UserID <= 0 || s.db == nil {
+			if claims == nil || claims.UserID <= 0 || claims.IsAgent() || s.db == nil {
 				return nil
 			}
 			u, err := s.db.GetUserByID(r.Context(), claims.UserID)

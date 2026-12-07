@@ -569,9 +569,16 @@ func (s *PRService) buildThreeWayMergeTree(
 	store *gotstore.RepoStore,
 	baseHash, srcHash, tgtHash object.Hash,
 ) (object.Hash, error) {
-	baseCommit, err := store.Objects.ReadCommit(baseHash)
-	if err != nil {
-		return "", fmt.Errorf("read base commit: %w", err)
+	var baseFiles []FileEntry
+	if baseHash != "" {
+		baseCommit, err := store.Objects.ReadCommit(baseHash)
+		if err != nil {
+			return "", fmt.Errorf("read base commit: %w", err)
+		}
+		baseFiles, err = flattenTree(store.Objects, baseCommit.TreeHash, "")
+		if err != nil {
+			return "", fmt.Errorf("flatten base tree: %w", err)
+		}
 	}
 	srcCommit, err := store.Objects.ReadCommit(srcHash)
 	if err != nil {
@@ -582,10 +589,6 @@ func (s *PRService) buildThreeWayMergeTree(
 		return "", fmt.Errorf("read target commit: %w", err)
 	}
 
-	baseFiles, err := flattenTree(store.Objects, baseCommit.TreeHash, "")
-	if err != nil {
-		return "", fmt.Errorf("flatten base tree: %w", err)
-	}
 	srcFiles, err := flattenTree(store.Objects, srcCommit.TreeHash, "")
 	if err != nil {
 		return "", fmt.Errorf("flatten source tree: %w", err)
@@ -715,7 +718,19 @@ func (s *PRService) finalizeMerge(
 
 	sourceBranchDeleted := false
 	if opts.DeleteSourceBranch {
-		sourceBranchDeleted = deleteSourceBranchAfterMerge(store, pr.SourceBranch, pr.TargetBranch, srcHash)
+		allowDelete := true
+		if repoModel, err := s.repoSvc.GetByID(ctx, pr.RepoID); err == nil && repoModel != nil &&
+			strings.TrimSpace(repoModel.DefaultBranch) == strings.TrimSpace(pr.SourceBranch) {
+			allowDelete = false
+		}
+		if allowDelete {
+			if reasons, err := s.EvaluateBranchUpdateGate(ctx, pr.RepoID, pr.SourceBranch, srcHash, ""); err != nil || len(reasons) > 0 {
+				allowDelete = false
+			}
+		}
+		if allowDelete {
+			sourceBranchDeleted = deleteSourceBranchAfterMerge(store, pr.SourceBranch, pr.TargetBranch, srcHash)
+		}
 	}
 
 	return mergeCommitHash, sourceBranchDeleted, nil
@@ -763,7 +778,8 @@ func (s *PRService) mergeRebase(
 		sourceCommits[i], sourceCommits[j] = sourceCommits[j], sourceCommits[i]
 	}
 
-	// Replay each commit on top of the target tip.
+	// Replay each commit on top of the evolving target tip via 3-way merge so
+	// target-only files and changes are preserved and real conflicts fail cleanly.
 	tip := tgtHash
 	var lastRebasedHash object.Hash
 	for _, commitHash := range sourceCommits {
@@ -772,15 +788,21 @@ func (s *PRService) mergeRebase(
 			return "", false, fmt.Errorf("rebase: read commit %s: %w", commitHash, err)
 		}
 
-		// Enrich the tree with entity metadata so the rebased commits stay
-		// consistent with structural merge / push-path expectations.
-		enrichedTree, err := enrichTreeWithEntities(store.Objects, original.TreeHash, "")
+		var parentHash object.Hash
+		if len(original.Parents) > 0 {
+			parentHash = original.Parents[0]
+		}
+		rebasedTree, err := s.buildThreeWayMergeTree(ctx, store, parentHash, commitHash, tip)
 		if err != nil {
-			return "", false, fmt.Errorf("rebase: enrich tree for %s: %w", commitHash, err)
+			var conflictErr *MergeConflictError
+			if errors.As(err, &conflictErr) {
+				return "", false, err
+			}
+			return "", false, fmt.Errorf("rebase: replay commit %s: %w", commitHash, err)
 		}
 
 		rebased := &object.CommitObj{
-			TreeHash:           enrichedTree,
+			TreeHash:           rebasedTree,
 			Parents:            []object.Hash{tip},
 			Author:             original.Author,
 			Timestamp:          original.Timestamp,
@@ -962,8 +984,27 @@ type mergePathDecision struct {
 
 func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEntry, tgtEntry FileEntry) (mergePathDecision, error) {
 	if srcEntry.BlobHash == "" {
-		// Deleted in source.
-		return mergePathDecision{}, nil
+		if baseEntry.BlobHash == "" {
+			// Added only in target — preserve target's file!
+			if tgtEntry.BlobHash == "" {
+				return mergePathDecision{}, nil
+			}
+			return mergePathDecision{
+				include:        true,
+				path:           path,
+				directBlobHash: object.Hash(tgtEntry.BlobHash),
+			}, nil
+		}
+		// Present in base and deleted in source.
+		if tgtEntry.BlobHash == "" || tgtEntry.BlobHash == baseEntry.BlobHash {
+			return mergePathDecision{}, nil
+		}
+		// Target modified a file that source deleted -> conflict.
+		return mergePathDecision{
+			include:  true,
+			path:     path,
+			conflict: true,
+		}, nil
 	}
 	if tgtEntry.BlobHash == "" && baseEntry.BlobHash == "" {
 		// New in source.
@@ -982,6 +1023,14 @@ func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEn
 			include:        true,
 			path:           path,
 			directBlobHash: object.Hash(tgtEntry.BlobHash),
+		}, nil
+	}
+	if tgtEntry.BlobHash == "" && baseEntry.BlobHash != "" {
+		// Target deleted a file that source modified -> conflict.
+		return mergePathDecision{
+			include:  true,
+			path:     path,
+			conflict: true,
 		}, nil
 	}
 	if baseEntry.BlobHash == tgtEntry.BlobHash {

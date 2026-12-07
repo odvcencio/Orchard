@@ -123,7 +123,15 @@ func (s *SQLiteDB) UpdateUserPassword(ctx context.Context, userID int64, passwor
 }
 
 func (s *SQLiteDB) UpdateUserProfile(ctx context.Context, userID int64, username, email string) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE users SET username = ?, email = ? WHERE id = ?`, username, email, userID)
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE users
+		 SET username = ?,
+		     email = ?,
+		     email_verified = CASE WHEN LOWER(email) = LOWER(?) THEN email_verified ELSE FALSE END,
+		     email_verified_at = CASE WHEN LOWER(email) = LOWER(?) THEN email_verified_at ELSE NULL END
+		 WHERE id = ?`,
+		username, email, email, email, userID,
+	)
 	return err
 }
 

@@ -425,15 +425,37 @@ func (s *Server) handleListRepoForks(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	page, perPage := parsePagination(r, 30, 200)
-	forks, err := s.repoSvc.ListForksPage(r.Context(), sourceRepo.ID, page, perPage)
+	allForks, err := s.repoSvc.ListForks(r.Context(), sourceRepo.ID)
 	if err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if forks == nil {
-		forks = []models.Repository{}
+	claims := auth.GetClaims(r.Context())
+	visible := make([]models.Repository, 0, len(allForks))
+	for i := range allForks {
+		fork := allForks[i]
+		if !fork.IsPrivate {
+			visible = append(visible, fork)
+			continue
+		}
+		if claims == nil || claims.UserID <= 0 || !claims.CanAccessRepo(fork.ID) {
+			continue
+		}
+		allowed, permErr := s.userHasRepoPermission(r.Context(), &fork, claims.UserID, repoActionRead)
+		if permErr == nil && allowed {
+			visible = append(visible, fork)
+		}
 	}
-	jsonResponse(w, http.StatusOK, forks)
+	start := (page - 1) * perPage
+	if start >= len(visible) {
+		jsonResponse(w, http.StatusOK, []models.Repository{})
+		return
+	}
+	end := start + perPage
+	if end > len(visible) {
+		end = len(visible)
+	}
+	jsonResponse(w, http.StatusOK, visible[start:end])
 }
 
 func (s *Server) handleGetRepoCreationPolicy(w http.ResponseWriter, r *http.Request) {

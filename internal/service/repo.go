@@ -19,7 +19,10 @@ import (
 	"github.com/odvcencio/orchard/internal/models"
 )
 
-var validRepoName = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+var (
+	validRepoName    = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
+	validTenantSlug  = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,62}$`)
+)
 
 var ErrRepositoryNameConflict = errors.New("repository name already exists")
 
@@ -287,6 +290,12 @@ func (s *RepoService) Fork(ctx context.Context, sourceRepoID, ownerID int64, req
 	if err := copyDirectoryFn(filepath.Join(sourceStore.Root(), "refs"), filepath.Join(fork.StoragePath, "refs")); err != nil {
 		return failFork("copy refs", err)
 	}
+	gitrawSrc := filepath.Join(sourceStore.Root(), "gitraw")
+	if info, statErr := os.Stat(gitrawSrc); statErr == nil && info.IsDir() {
+		if err := copyDirectoryFn(gitrawSrc, filepath.Join(fork.StoragePath, "gitraw")); err != nil {
+			return failFork("copy gitraw", err)
+		}
+	}
 	if err := s.db.CloneRepoMetadata(ctx, sourceRepo.ID, fork.ID); err != nil {
 		return failFork("clone repo metadata", err)
 	}
@@ -422,10 +431,23 @@ func (s *RepoService) OpenStoreByID(ctx context.Context, repoID int64) (*gotstor
 	return gotstore.Open(repo.StoragePath)
 }
 
+// OpenExistingStoreByID opens an existing object store without auto-creating
+// missing directories on disk. Use on mirror/read paths to fail closed on mount faults.
+func (s *RepoService) OpenExistingStoreByID(ctx context.Context, repoID int64) (*gotstore.RepoStore, error) {
+	repo, err := s.db.GetRepositoryByID(ctx, repoID)
+	if err != nil {
+		return nil, fmt.Errorf("repo %d: %w", repoID, err)
+	}
+	if repo.StoragePath == "" || repo.StoragePath == "pending" {
+		repo.StoragePath = s.resolveStoragePath(ctx, repo)
+	}
+	return gotstore.OpenExisting(repo.StoragePath)
+}
+
 func (s *RepoService) storagePathForNewRepo(ctx context.Context, repoID int64) string {
 	repoPath := filepath.Join(s.storagePath, fmt.Sprintf("%d", repoID))
 	tenantID, ok := database.TenantIDFromContext(ctx)
-	if !ok {
+	if !ok || !validTenantSlug.MatchString(tenantID) {
 		return repoPath
 	}
 	return filepath.Join(s.storagePath, tenantID, fmt.Sprintf("%d", repoID))

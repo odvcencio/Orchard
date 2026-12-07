@@ -241,10 +241,10 @@ func (p *PostgresDB) ClaimIndexingJob(ctx context.Context) (*models.IndexingJob,
 			 updated_at = NOW()
 		 FROM next_job
 		 WHERE j.id = next_job.id
-		 RETURNING j.id, j.repo_id, j.commit_hash, j.job_type, j.status, j.attempt_count, j.max_attempts, j.last_error, j.next_attempt_at, j.created_at, j.updated_at, j.started_at, j.completed_at`,
+		 RETURNING j.id, j.repo_id, COALESCE((SELECT tenant_id FROM repositories WHERE id = j.repo_id), ''), j.commit_hash, j.job_type, j.status, j.attempt_count, j.max_attempts, j.last_error, j.next_attempt_at, j.created_at, j.updated_at, j.started_at, j.completed_at`,
 		models.IndexJobQueued, models.IndexJobInProgress, staleBefore,
 	)
-	job, err := scanPostgresIndexingJob(row)
+	job, err := scanPostgresIndexingJobWithTenant(row)
 	if err != nil {
 		if err == sql.ErrNoRows {
 			return nil, nil
@@ -340,6 +340,43 @@ func (p *PostgresDB) GetIndexingJobStatus(ctx context.Context, repoID int64, com
 		return nil, err
 	}
 	return job, nil
+}
+
+func scanPostgresIndexingJobWithTenant(row *sql.Row) (*models.IndexingJob, error) {
+	var job models.IndexingJob
+	var jobType string
+	var status string
+	var startedAt sql.NullTime
+	var completedAt sql.NullTime
+	if err := row.Scan(
+		&job.ID,
+		&job.RepoID,
+		&job.TenantID,
+		&job.CommitHash,
+		&jobType,
+		&status,
+		&job.AttemptCount,
+		&job.MaxAttempts,
+		&job.LastError,
+		&job.NextAttemptAt,
+		&job.CreatedAt,
+		&job.UpdatedAt,
+		&startedAt,
+		&completedAt,
+	); err != nil {
+		return nil, err
+	}
+	job.JobType = models.IndexJobType(jobType)
+	job.Status = models.IndexJobStatus(status)
+	if startedAt.Valid {
+		v := startedAt.Time
+		job.StartedAt = &v
+	}
+	if completedAt.Valid {
+		v := completedAt.Time
+		job.CompletedAt = &v
+	}
+	return &job, nil
 }
 
 func scanPostgresIndexingJob(row *sql.Row) (*models.IndexingJob, error) {

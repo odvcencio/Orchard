@@ -15,6 +15,10 @@ spec:
     - ports:
         - port: 3000
           protocol: TCP
+        {{- if .Values.ssh.enabled }}
+        - port: {{ .Values.ssh.port | default 2222 }}
+          protocol: TCP
+        {{- end }}
   egress:
     - ports:
         - port: 5432

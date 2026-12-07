@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -281,7 +282,8 @@ func (s *Server) handleGrepStructuralReplace(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleEntityEdit(w http.ResponseWriter, r *http.Request) {
-	if _, ok := s.authorizeRepoRequest(w, r, true); !ok {
+	repoModel, ok := s.authorizeRepoRequest(w, r, true)
+	if !ok {
 		return
 	}
 	owner := r.PathValue("owner")
@@ -309,10 +311,28 @@ func (s *Server) handleEntityEdit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	targetBranch := strings.TrimSpace(req.Branch)
+	if targetBranch == "" {
+		targetBranch = strings.TrimSpace(req.Ref)
+	}
+	if s.prSvc != nil && repoModel != nil && targetBranch != "" {
+		rule, err := s.prSvc.GetBranchProtectionRule(r.Context(), repoModel.ID, targetBranch)
+		if err != nil && !errors.Is(err, sql.ErrNoRows) {
+			slog.Error("check branch protection for entity edit", "error", err)
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if rule != nil && rule.Enabled && (rule.RequireApprovals || rule.RequireStatusChecks ||
+			rule.RequireEntityOwnerApproval || rule.RequireLintPass ||
+			rule.RequireNoNewDeadCode || rule.RequireSignedCommits) {
+			jsonError(w, "direct entity edits are blocked on protected branch "+targetBranch+"; open a pull request", http.StatusForbidden)
+			return
+		}
+	}
+
 	result, err := s.codeIntelSvc.EntityEdit(r.Context(), owner, repo, req)
 	if err != nil {
-		slog.Error("entity edit", "error", err)
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		writeAppErr(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, result)

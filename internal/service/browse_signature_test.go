@@ -3,8 +3,8 @@ package service
 import (
 	"context"
 	"crypto/ed25519"
-	"crypto/md5"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"path/filepath"
@@ -52,7 +52,8 @@ func TestBrowseServiceGetCommitVerifiesSignedCommit(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp := fmt.Sprintf("%x", md5.Sum(pubKey.Marshal()))
+	hash := sha256.Sum256(pubKey.Marshal())
+	fp := "SHA256:" + base64.RawStdEncoding.EncodeToString(hash[:])
 	if err := db.CreateSSHKey(ctx, &models.SSHKey{
 		UserID:      user.ID,
 		Name:        "test",
@@ -180,6 +181,103 @@ func TestBrowseServiceGetCommitUnverifiedWhenKeyUnknown(t *testing.T) {
 	}
 	if info.Verified {
 		t.Fatalf("expected unverified commit when signing key is unknown")
+	}
+}
+
+func TestBrowseServiceListCommitsPrefersNewestReachableCommits(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	db, err := database.OpenSQLite(filepath.Join(tmpDir, "test.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	user := &models.User{Username: "alice", Email: "alice@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+
+	repoSvc := NewRepoService(db, filepath.Join(tmpDir, "repos"))
+	if _, err := repoSvc.Create(ctx, user.ID, "repo", "", false); err != nil {
+		t.Fatal(err)
+	}
+	store, err := repoSvc.OpenStore(ctx, "alice", "repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	blobHash, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	treeHash, err := store.Objects.WriteTree(&object.TreeObj{Entries: []object.TreeEntry{{Name: "main.go", BlobHash: blobHash}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  treeHash,
+		Author:    "alice",
+		Timestamp: 100,
+		Message:   "base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mainHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  treeHash,
+		Parents:   []object.Hash{baseHash},
+		Author:    "alice",
+		Timestamp: 200,
+		Message:   "main",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	sideHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  treeHash,
+		Parents:   []object.Hash{baseHash},
+		Author:    "alice",
+		Timestamp: 300,
+		Message:   "side",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mergeHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  treeHash,
+		Parents:   []object.Hash{mainHash, sideHash},
+		Author:    "alice",
+		Timestamp: 400,
+		Message:   "merge",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/main", mergeHash); err != nil {
+		t.Fatal(err)
+	}
+
+	browse := NewBrowseService(repoSvc)
+	commits, err := browse.ListCommits(ctx, "alice", "repo", "main", 4, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commits) != 4 {
+		t.Fatalf("expected 4 commits, got %d", len(commits))
+	}
+
+	got := []string{commits[0].Message, commits[1].Message, commits[2].Message, commits[3].Message}
+	want := []string{"merge", "side", "main", "base"}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("commit order = %v, want %v", got, want)
+		}
 	}
 }
 

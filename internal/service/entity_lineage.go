@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/odvcencio/gotreesitter/grammars"
 	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/orchard/internal/database"
@@ -16,10 +17,10 @@ import (
 )
 
 type EntityLineageService struct {
-	db database.DB
+	db database.CodeIntelStore
 }
 
-func NewEntityLineageService(db database.DB) *EntityLineageService {
+func NewEntityLineageService(db database.CodeIntelStore) *EntityLineageService {
 	return &EntityLineageService{db: db}
 }
 
@@ -351,8 +352,14 @@ func collectEntitySnapshotsForFile(store *object.Store, fullPath string, file Fi
 		return snapshots
 	}
 
+	// No entity list attached. Use denylist to skip large data format files
+	// that would produce enormous ASTs (OOM risk), but allow code files
+	// through for inline extraction as a fallback.
 	blob, err := store.ReadBlob(object.Hash(file.BlobHash))
 	if err != nil {
+		return nil
+	}
+	if entity.ShouldSkipExtraction(detectLangName(fullPath), int64(len(blob.Data)), false) {
 		return nil
 	}
 	extracted, err := entity.Extract(fullPath, blob.Data)
@@ -393,6 +400,14 @@ func extractedEntityKindToString(k entity.EntityKind) string {
 	default:
 		return "unknown"
 	}
+}
+
+func detectLangName(filename string) string {
+	entry := grammars.DetectLanguage(filename)
+	if entry == nil {
+		return ""
+	}
+	return entry.Name
 }
 
 func syntheticEntityHash(path, name, declKind, receiver, bodyHash string) string {

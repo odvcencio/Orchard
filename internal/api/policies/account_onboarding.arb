@@ -1,0 +1,19 @@
+rule RequireVerifiedEmail priority 1 {
+    when {
+        policy.require_verified_email == true
+        and account.has_verified_email == false
+    }
+    then BlockOnboarding {
+        reason: "email verification required",
+    }
+}
+
+rule RequirePasskeyEnrollment priority 2 {
+    when {
+        policy.require_passkey_enrollment == true
+        and account.has_passkey == false
+    }
+    then BlockOnboarding {
+        reason: "passkey registration required",
+    }
+}

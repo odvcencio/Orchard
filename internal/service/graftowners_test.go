@@ -1,8 +1,12 @@
 package service
 
 import (
+	"context"
 	"reflect"
 	"testing"
+
+	"github.com/odvcencio/orchard/internal/database"
+	"github.com/odvcencio/orchard/internal/models"
 )
 
 func TestParseGotOwnersResolvesTeamOwners(t *testing.T) {
@@ -25,12 +29,89 @@ func:ProcessOrder @team/backend
 	}
 
 	owners := cfg.ownersForChange(change)
-	users, unresolved := cfg.resolveOwners(owners)
+	users, unresolved, err := cfg.resolveOwners(context.Background(), nil, nil, owners)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(unresolved) != 0 {
 		t.Fatalf("expected no unresolved teams, got %v", unresolved)
 	}
 
 	wantUsers := []string{"alice", "bob"}
+	if !reflect.DeepEqual(users, wantUsers) {
+		t.Fatalf("unexpected users: got %v want %v", users, wantUsers)
+	}
+}
+
+func TestParseGotOwnersFallsBackToOrgTeamOwners(t *testing.T) {
+	ctx := context.Background()
+	tmpDir := t.TempDir()
+
+	db, err := database.OpenSQLite(tmpDir + "/test.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	owner := &models.User{Username: "alice", Email: "alice@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	member := &models.User{Username: "bob", Email: "bob@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, member); err != nil {
+		t.Fatal(err)
+	}
+	org := &models.Org{Name: "acme", DisplayName: "Acme"}
+	if err := db.CreateOrg(ctx, org); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddOrgMember(ctx, &models.OrgMember{OrgID: org.ID, UserID: owner.ID, Role: "owner"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddOrgMember(ctx, &models.OrgMember{OrgID: org.ID, UserID: member.ID, Role: "member"}); err != nil {
+		t.Fatal(err)
+	}
+	team := &models.OrgTeam{OrgID: org.ID, Slug: "platform", Name: "Platform"}
+	if err := db.CreateOrgTeam(ctx, team); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddOrgTeamMember(ctx, team.ID, member.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := &models.Repository{
+		OwnerOrgID:    &org.ID,
+		Name:          "repo",
+		DefaultBranch: "main",
+		IsPrivate:     true,
+		StoragePath:   tmpDir + "/repo",
+	}
+	if err := db.CreateRepository(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := parseGraftOwners([]byte("func:ProcessOrder @team/platform\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	owners := cfg.ownersForChange(ownerEntityChange{
+		Path:     "main.go",
+		Key:      "decl:function_definition::ProcessOrder",
+		Name:     "ProcessOrder",
+		DeclKind: "function_definition",
+	})
+	users, unresolved, err := cfg.resolveOwners(ctx, db, repo, owners)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(unresolved) != 0 {
+		t.Fatalf("expected no unresolved teams, got %v", unresolved)
+	}
+	wantUsers := []string{"bob"}
 	if !reflect.DeepEqual(users, wantUsers) {
 		t.Fatalf("unexpected users: got %v want %v", users, wantUsers)
 	}

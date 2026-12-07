@@ -1,0 +1,22 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "orchard.fullname" . }}
+  labels:
+    {{- include "orchard.labels" . | nindent 4 }}
+data:
+  ORCHARD_DB_DRIVER: {{ .Values.config.database.driver | quote }}
+  ORCHARD_STORAGE_PATH: "/data/repos"
+  {{- if .Values.config.cors.allowedOrigins }}
+  ORCHARD_CORS_ALLOW_ORIGINS: {{ join "," .Values.config.cors.allowedOrigins | quote }}
+  {{- end }}
+  {{- if .Values.config.launch.releaseAllowedUsers }}
+  ORCHARD_RELEASE_ALLOWED_USERS: {{ join "," .Values.config.launch.releaseAllowedUsers | quote }}
+  {{- end }}
+  ORCHARD_AUTH_TOKEN_DURATION: {{ .Values.config.auth.tokenDuration | quote }}
+  {{- if .Values.config.webauthn.origin }}
+  ORCHARD_WEBAUTHN_ORIGIN: {{ .Values.config.webauthn.origin | quote }}
+  {{- end }}
+  {{- if .Values.config.webauthn.rpID }}
+  ORCHARD_WEBAUTHN_RPID: {{ .Values.config.webauthn.rpID | quote }}
+  {{- end }}

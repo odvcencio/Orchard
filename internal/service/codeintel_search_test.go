@@ -3,7 +3,7 @@ package service
 import (
 	"testing"
 
-	"github.com/odvcencio/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 func TestSelectorContainsFilterSyntax(t *testing.T) {

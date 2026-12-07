@@ -13,6 +13,7 @@ import (
 	"github.com/odvcencio/graft/pkg/entity"
 	"github.com/odvcencio/graft/pkg/object"
 	gotrepo "github.com/odvcencio/graft/pkg/repo"
+	"github.com/odvcencio/orchard/internal/apperr"
 	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/entityutil"
 )
@@ -130,11 +131,11 @@ var ErrEntityNotFound = errors.New("entity not found")
 type DiffService struct {
 	repoSvc    *RepoService
 	browseSvc  *BrowseService
-	db         database.DB
+	db         database.CodeIntelStore
 	lineageSvc *EntityLineageService
 }
 
-func NewDiffService(repoSvc *RepoService, browseSvc *BrowseService, db database.DB, lineageSvc *EntityLineageService) *DiffService {
+func NewDiffService(repoSvc *RepoService, browseSvc *BrowseService, db database.CodeIntelStore, lineageSvc *EntityLineageService) *DiffService {
 	return &DiffService{repoSvc: repoSvc, browseSvc: browseSvc, db: db, lineageSvc: lineageSvc}
 }
 
@@ -195,8 +196,14 @@ func (s *DiffService) DiffRefs(ctx context.Context, owner, repo, baseRef, headRe
 		headMap[f.Path] = f
 	}
 
-	// Find changed files
-	var fileDiffs []FileDiffResponse
+	// Collect changed file paths.
+	type diffWork struct {
+		path      string
+		baseEntry FileEntry
+		headEntry FileEntry
+		hasBase   bool
+	}
+	var work []diffWork
 
 	// Files in head (modified or added)
 	for path, headEntry := range headMap {
@@ -204,40 +211,58 @@ func (s *DiffService) DiffRefs(ctx context.Context, owner, repo, baseRef, headRe
 		if exists && baseEntry.BlobHash == headEntry.BlobHash {
 			continue // unchanged
 		}
-		var baseData, headData []byte
-		if exists {
-			baseData, err = readBlobData(store.Objects, object.Hash(baseEntry.BlobHash))
-			if err != nil {
-				continue
-			}
-		}
-		headData, err = readBlobData(store.Objects, object.Hash(headEntry.BlobHash))
-		if err != nil {
-			continue
-		}
-		fd, err := diff.DiffFiles(path, baseData, headData)
-		if err != nil {
-			continue
-		}
-		if len(fd.Changes) > 0 {
-			fileDiffs = append(fileDiffs, fileDiffToResponse(fd))
-		}
+		work = append(work, diffWork{path: path, baseEntry: baseEntry, headEntry: headEntry, hasBase: exists})
 	}
 
 	// Files only in base (deleted)
 	for path, baseEntry := range baseMap {
 		if _, exists := headMap[path]; !exists {
-			baseData, err := readBlobData(store.Objects, object.Hash(baseEntry.BlobHash))
+			work = append(work, diffWork{path: path, baseEntry: baseEntry, hasBase: true})
+		}
+	}
+
+	// Sort work items by path for deterministic worker assignment.
+	sort.Slice(work, func(i, j int) bool { return work[i].path < work[j].path })
+
+	// Build path slice for the worker pool.
+	workPaths := make([]string, len(work))
+	for i, w := range work {
+		workPaths[i] = w.path
+	}
+
+	// Process files in parallel using the shared worker pool pattern.
+	results := make([]FileDiffResponse, len(work))
+	include := make([]bool, len(work))
+	_ = runPathWorkers(ctx, workPaths, func(i int, _ string) error {
+		w := work[i]
+		var baseData, headData []byte
+		if w.hasBase && w.baseEntry.BlobHash != "" {
+			var err error
+			baseData, err = readBlobData(store.Objects, object.Hash(w.baseEntry.BlobHash))
 			if err != nil {
-				continue
+				return nil // skip file on read error
 			}
-			fd, err := diff.DiffFiles(path, baseData, nil)
+		}
+		if w.headEntry.BlobHash != "" {
+			var err error
+			headData, err = readBlobData(store.Objects, object.Hash(w.headEntry.BlobHash))
 			if err != nil {
-				continue
+				return nil // skip file on read error
 			}
-			if len(fd.Changes) > 0 {
-				fileDiffs = append(fileDiffs, fileDiffToResponse(fd))
-			}
+		}
+		fd, err := diff.DiffFiles(w.path, baseData, headData)
+		if err != nil || len(fd.Changes) == 0 {
+			return nil
+		}
+		results[i] = fileDiffToResponse(fd)
+		include[i] = true
+		return nil
+	})
+
+	fileDiffs := make([]FileDiffResponse, 0, len(work))
+	for i, r := range results {
+		if include[i] {
+			fileDiffs = append(fileDiffs, r)
 		}
 	}
 
@@ -247,9 +272,7 @@ func (s *DiffService) DiffRefs(ctx context.Context, owner, repo, baseRef, headRe
 		Summary: summarizeSemanticChanges(fileDiffs),
 		Files:   fileDiffs,
 	}
-	if semverRec, semverErr := s.RecommendSemver(ctx, owner, repo, baseRef, headRef); semverErr == nil {
-		resp.Semver = semverRec
-	}
+	resp.Semver = recommendSemverFromFileDiffs(baseRef, headRef, fileDiffs)
 	return resp, nil
 }
 
@@ -391,7 +414,7 @@ func (s *DiffService) EntityHistory(ctx context.Context, owner, repo, ref, stabl
 	name = strings.TrimSpace(name)
 	bodyHash = strings.TrimSpace(bodyHash)
 	if stableID == "" && name == "" && bodyHash == "" {
-		return nil, fmt.Errorf("stable_id, name, or body_hash query is required")
+		return nil, apperr.New(apperr.BadRequest, "stable_id, name, or body_hash query is required", nil)
 	}
 
 	store, err := s.repoSvc.OpenStore(ctx, owner, repo)
@@ -457,7 +480,7 @@ func (s *DiffService) EntityHistory(ctx context.Context, owner, repo, ref, stabl
 				hits = append(hits, EntityHistoryHit{
 					CommitHash: string(h),
 					StableID:   v.StableID,
-					Author:     commit.Author,
+					Author:     maskAuthorEmail(commit.Author),
 					Timestamp:  commit.Timestamp,
 					Message:    commit.Message,
 					Path:       v.Path,
@@ -489,7 +512,7 @@ func (s *DiffService) EntityLog(ctx context.Context, owner, repo, ref, path, key
 	key = strings.TrimSpace(key)
 	path = strings.TrimSpace(path)
 	if key == "" {
-		return nil, fmt.Errorf("key query is required")
+		return nil, apperr.New(apperr.BadRequest, "key query is required", nil)
 	}
 	if limit <= 0 {
 		limit = 50
@@ -516,7 +539,7 @@ func (s *DiffService) EntityLog(ctx context.Context, owner, repo, ref, path, key
 		}
 		hits = append(hits, EntityLogHit{
 			CommitHash: string(e.Hash),
-			Author:     e.Commit.Author,
+			Author:     maskAuthorEmail(e.Commit.Author),
 			Timestamp:  e.Commit.Timestamp,
 			Message:    e.Commit.Message,
 			Path:       path,
@@ -533,12 +556,12 @@ func (s *DiffService) EntityBlame(ctx context.Context, owner, repo, ref, path, k
 		return nil, err
 	}
 	if len(hits) == 0 {
-		return nil, ErrEntityNotFound
+		return nil, apperr.New(apperr.NotFound, "entity not found", ErrEntityNotFound)
 	}
 	top := hits[0]
 	return &EntityBlameInfo{
 		CommitHash: top.CommitHash,
-		Author:     top.Author,
+		Author:     maskAuthorEmail(top.Author),
 		Timestamp:  top.Timestamp,
 		Message:    top.Message,
 		Path:       top.Path,
@@ -728,6 +751,58 @@ func summarizeSemanticChanges(files []FileDiffResponse) DiffSummaryCounts {
 	return summary
 }
 
+func recommendSemverFromFileDiffs(baseRef, headRef string, files []FileDiffResponse) *SemverRecommendation {
+	rec := &SemverRecommendation{
+		Base: baseRef,
+		Head: headRef,
+		Bump: "none",
+	}
+	impact := semverNone
+	seenBreaking := make(map[string]bool)
+	seenFeatures := make(map[string]bool)
+	seenFixes := make(map[string]bool)
+
+	for _, file := range files {
+		for _, change := range file.Changes {
+			label := formatEntityChangeInfoLabel(file.Path, change)
+			exported := isExportedEntityInfo(change.Before) || isExportedEntityInfo(change.After)
+
+			switch change.Type {
+			case "removed":
+				if exported {
+					impact = maxSemverImpact(impact, semverMajor)
+					addUniqueStringSlice(&rec.BreakingChanges, seenBreaking, "removed "+label)
+				} else {
+					impact = maxSemverImpact(impact, semverPatch)
+					addUniqueStringSlice(&rec.Fixes, seenFixes, "removed internal "+label)
+				}
+			case "added":
+				if exported {
+					impact = maxSemverImpact(impact, semverMinor)
+					addUniqueStringSlice(&rec.Features, seenFeatures, "added "+label)
+				} else {
+					impact = maxSemverImpact(impact, semverPatch)
+					addUniqueStringSlice(&rec.Fixes, seenFixes, "added internal "+label)
+				}
+			case "modified":
+				if exported && hasEntityInfoSignatureChange(change.Before, change.After) {
+					impact = maxSemverImpact(impact, semverMajor)
+					addUniqueStringSlice(&rec.BreakingChanges, seenBreaking, "changed signature "+label)
+				} else {
+					impact = maxSemverImpact(impact, semverPatch)
+					addUniqueStringSlice(&rec.Fixes, seenFixes, "modified "+label)
+				}
+			}
+		}
+	}
+
+	rec.Bump = impact.String()
+	sort.Strings(rec.BreakingChanges)
+	sort.Strings(rec.Features)
+	sort.Strings(rec.Fixes)
+	return rec
+}
+
 func classifySemanticChangeInfo(change EntityChangeInfo) string {
 	switch change.Type {
 	case "added":
@@ -751,6 +826,19 @@ func classifySemanticChangeInfo(change EntityChangeInfo) string {
 		}
 		return semanticChangeOther
 	}
+}
+
+func formatEntityChangeInfoLabel(path string, change EntityChangeInfo) string {
+	name := ""
+	switch {
+	case change.After != nil && strings.TrimSpace(change.After.Name) != "":
+		name = change.After.Name
+	case change.Before != nil && strings.TrimSpace(change.Before.Name) != "":
+		name = change.Before.Name
+	default:
+		name = change.Key
+	}
+	return fmt.Sprintf("%s (%s)", name, path)
 }
 
 type semverImpact uint8
@@ -823,6 +911,17 @@ func isExportedName(name string) bool {
 		return unicode.IsUpper(r)
 	}
 	return false
+}
+
+func isExportedEntityInfo(info *EntityInfo) bool {
+	if info == nil {
+		return false
+	}
+	if isExportedName(info.Name) {
+		return true
+	}
+	sig := strings.ToLower(strings.TrimSpace(info.Signature))
+	return strings.HasPrefix(sig, "export ") || strings.Contains(sig, " public ")
 }
 
 func firstEntitySignatureLine(e *entity.Entity) string {

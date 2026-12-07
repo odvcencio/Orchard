@@ -12,9 +12,9 @@ import (
 	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/internal/models"
-	"github.com/odvcencio/canopy/pkg/model"
-	"github.com/odvcencio/canopy/pkg/query"
-	"github.com/odvcencio/canopy/pkg/xref"
+	"m31labs.dev/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/query"
+	"m31labs.dev/canopy/pkg/xref"
 )
 
 var (

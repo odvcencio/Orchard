@@ -1,18 +1,23 @@
-# Build WASM + Go binary (frontend is built separately)
-FROM golang:1.25-alpine AS builder
-RUN apk add --no-cache make
+# Single pure-Go GoSX static binary (UI + API + Graft/Git protocols + MCP)
+FROM golang:1.26-alpine AS builder
+RUN apk add --no-cache git
+ENV GOPROXY=https://proxy.golang.org,direct \
+    GOPRIVATE=github.com/M31-Labs/* \
+    GONOSUMDB=github.com/M31-Labs/* \
+    GOTOOLCHAIN=auto
 WORKDIR /app
-ARG WASM_GO_TAGS=grammar_set_core
 COPY go.mod go.sum ./
-RUN go mod download
+RUN sed -i '/^replace /d' go.mod && go mod download
 COPY . .
-# Build binary (frontend served by Next.js service in production)
-RUN CGO_ENABLED=0 go build -ldflags="-s -w" -o /orchard ./cmd/orchard
+RUN sed -i '/^replace /d' go.mod && CGO_ENABLED=0 go build -ldflags="-s -w" -o /orchard ./cmd/orchard
 
-# Minimal runtime
+# Minimal runtime — zero Node.js, zero runtime dependencies
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates
 COPY --from=builder /orchard /usr/local/bin/orchard
+RUN mkdir -p /data && chown 1000:1000 /data
+RUN addgroup -S orchard && adduser -S orchard -G orchard
+USER orchard
 EXPOSE 3000
 ENTRYPOINT ["orchard"]
 CMD ["serve"]

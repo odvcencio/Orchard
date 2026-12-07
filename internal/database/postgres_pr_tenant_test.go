@@ -40,6 +40,7 @@ func setupPostgresPRTenantTestDB(t *testing.T) *PostgresDB {
 			entity_stable_id TEXT NOT NULL DEFAULT '',
 			line_number INTEGER,
 			commit_hash TEXT NOT NULL DEFAULT '',
+			parent_comment_id INTEGER,
 			created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
 			tenant_id TEXT NOT NULL
 		)`,

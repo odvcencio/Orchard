@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"strings"
 	"testing"
 )
 
@@ -81,5 +82,37 @@ func TestSetPostgresTenantContextReturnsExecError(t *testing.T) {
 	}
 	if got := err.Error(); got != "set postgres tenant context: boom" {
 		t.Fatalf("error = %q, want %q", got, "set postgres tenant context: boom")
+	}
+}
+
+func TestRepairLegacyTenancyColumnsExecutesExpectedStatements(t *testing.T) {
+	execer := &fakeTenantExecer{}
+	if err := repairLegacyTenancyColumns(context.Background(), execer); err != nil {
+		t.Fatalf("repairLegacyTenancyColumns() error = %v, want nil", err)
+	}
+	if len(execer.calls) == 0 {
+		t.Fatal("repairLegacyTenancyColumns() executed no statements")
+	}
+
+	wantFragments := []string{
+		`ALTER TABLE org_members ADD COLUMN IF NOT EXISTS tenant_id`,
+		`ALTER TABLE collaborators ADD COLUMN IF NOT EXISTS tenant_id`,
+		`ALTER TABLE repo_stars ADD COLUMN IF NOT EXISTS tenant_id`,
+		`ALTER TABLE notifications ADD COLUMN IF NOT EXISTS tenant_id`,
+		`CREATE INDEX IF NOT EXISTS idx_repo_stars_tenant_repo`,
+		`CREATE INDEX IF NOT EXISTS idx_notifications_tenant_user_unread`,
+		`CREATE OR REPLACE FUNCTION orchard_tenant_rls_match`,
+	}
+	for _, fragment := range wantFragments {
+		found := false
+		for _, call := range execer.calls {
+			if strings.Contains(call.query, fragment) {
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("expected executed statements to contain %q", fragment)
+		}
 	}
 }

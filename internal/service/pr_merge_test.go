@@ -39,7 +39,7 @@ func TestPRMergeReturnsStructuredConflictAndPreservesTargetRef(t *testing.T) {
 		TargetBranch: "main",
 	}
 
-	_, err := prSvc.Merge(ctx, "alice", "repo", pr, "alice")
+	_, _, err := prSvc.Merge(ctx, "alice", "repo", pr, "alice", MergeOptions{Method: MergeMethodStructural})
 	if err == nil {
 		t.Fatal("expected merge conflict error")
 	}
@@ -58,6 +58,81 @@ func TestPRMergeReturnsStructuredConflictAndPreservesTargetRef(t *testing.T) {
 	}
 	if headAfter != mainHead {
 		t.Fatalf("target branch should remain unchanged on conflict: got %s want %s", headAfter, mainHead)
+	}
+}
+
+func TestPRMergeSupportsSquashAndDeletesSourceBranch(t *testing.T) {
+	ctx, prSvc, store, repo := setupPRMergeTestService(t)
+
+	base := writeMainCommit(t, store, "package main\n\nfunc A() int { return 0 }\n", nil, "base", 1700000050)
+	mainHead := writeMainCommit(t, store, "package main\n\nfunc A() int { return 1 }\n", []object.Hash{base}, "main", 1700000060)
+	featureHead := writeMainCommit(t, store, "package main\n\nfunc A() int { return 0 }\n\nfunc B() int { return 3 }\n", []object.Hash{base}, "feature", 1700000070)
+
+	if err := store.Refs.Set("heads/main", mainHead); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/feature", featureHead); err != nil {
+		t.Fatal(err)
+	}
+
+	pr := &models.PullRequest{
+		RepoID:       repo.ID,
+		Title:        "squash",
+		Body:         "",
+		State:        models.PullRequestStateOpen,
+		AuthorID:     1,
+		SourceBranch: "feature",
+		TargetBranch: "main",
+	}
+	if err := prSvc.db.CreatePullRequest(ctx, pr); err != nil {
+		t.Fatal(err)
+	}
+
+	mergeHash, sourceDeleted, err := prSvc.Merge(ctx, "alice", "repo", pr, "alice", MergeOptions{
+		Method:             MergeMethodSquash,
+		DeleteSourceBranch: true,
+	})
+	if err != nil {
+		t.Fatalf("Merge: %v", err)
+	}
+	if !sourceDeleted {
+		t.Fatal("expected source branch to be deleted after squash merge")
+	}
+	if mergeHash == "" {
+		t.Fatal("expected merge hash")
+	}
+
+	mergedHead, err := store.Refs.Get("heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mergedHead != mergeHash {
+		t.Fatalf("target head = %s, want %s", mergedHead, mergeHash)
+	}
+
+	mergedCommit, err := store.Objects.ReadCommit(mergeHash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mergedCommit.Parents) != 1 {
+		t.Fatalf("squash merge parent count = %d, want 1", len(mergedCommit.Parents))
+	}
+	if mergedCommit.Parents[0] != mainHead {
+		t.Fatalf("squash merge parent = %s, want %s", mergedCommit.Parents[0], mainHead)
+	}
+	if !strings.Contains(mergedCommit.Message, "Squash merge pull request") {
+		t.Fatalf("unexpected squash merge message %q", mergedCommit.Message)
+	}
+
+	if _, err := store.Refs.Get("heads/feature"); err == nil {
+		t.Fatal("expected source branch ref to be deleted")
+	}
+
+	if pr.MergeMethod != MergeMethodSquash {
+		t.Fatalf("pr.MergeMethod = %q, want %q", pr.MergeMethod, MergeMethodSquash)
+	}
+	if pr.State != models.PullRequestStateMerged {
+		t.Fatalf("pr.State = %q, want %q", pr.State, models.PullRequestStateMerged)
 	}
 }
 
@@ -128,11 +203,11 @@ func TestPRMergeStateSyncErrorRollsBackTargetRefOnDBFailure(t *testing.T) {
 
 	dbErr := errors.New("update failed")
 	prSvc.db = &updatePullRequestHookDB{
-		DB:        prSvc.db,
+		prDB:      prSvc.db,
 		updateErr: dbErr,
 	}
 
-	mergeHash, err := prSvc.Merge(ctx, "alice", "repo", pr, "alice")
+	mergeHash, _, err := prSvc.Merge(ctx, "alice", "repo", pr, "alice", MergeOptions{Method: MergeMethodStructural})
 	if err == nil {
 		t.Fatal("expected merge to fail when UpdatePullRequest fails")
 	}
@@ -214,7 +289,7 @@ func TestPRMergeStateSyncErrorSurfacesDesyncWhenRollbackFails(t *testing.T) {
 	dbErr := errors.New("update failed")
 	var concurrentHead object.Hash
 	prSvc.db = &updatePullRequestHookDB{
-		DB:        prSvc.db,
+		prDB:      prSvc.db,
 		updateErr: dbErr,
 		onUpdate: func(pr *models.PullRequest) error {
 			mergeHead := object.Hash(pr.MergeCommit)
@@ -236,7 +311,7 @@ func TestPRMergeStateSyncErrorSurfacesDesyncWhenRollbackFails(t *testing.T) {
 		},
 	}
 
-	_, err := prSvc.Merge(ctx, "alice", "repo", pr, "alice")
+	_, _, err := prSvc.Merge(ctx, "alice", "repo", pr, "alice", MergeOptions{Method: MergeMethodStructural})
 	if err == nil {
 		t.Fatal("expected merge to fail when UpdatePullRequest fails")
 	}
@@ -663,7 +738,7 @@ func writeMainCommit(t *testing.T, store *gotstore.RepoStore, content string, pa
 }
 
 type updatePullRequestHookDB struct {
-	database.DB
+	prDB
 	onUpdate  func(pr *models.PullRequest) error
 	updateErr error
 }
@@ -677,5 +752,5 @@ func (d *updatePullRequestHookDB) UpdatePullRequest(ctx context.Context, pr *mod
 	if d.updateErr != nil {
 		return d.updateErr
 	}
-	return d.DB.UpdatePullRequest(ctx, pr)
+	return d.prDB.UpdatePullRequest(ctx, pr)
 }

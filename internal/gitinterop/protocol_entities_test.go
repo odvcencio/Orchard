@@ -74,7 +74,7 @@ func TestExtractEntitiesForCommitsRewritesCommitTree(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	handler := &SmartHTTPHandler{db: db}
+	handler := &orchardBackend{db: db}
 	updates := []refUpdate{{newHash: GitHash(gitCommitHash), refName: "refs/heads/main"}}
 	overrides, err := handler.extractEntitiesForCommits(ctx, store, repo.ID, updates)
 	if err != nil {

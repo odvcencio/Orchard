@@ -39,6 +39,12 @@ func (s *Server) handleCreateOrg(w http.ResponseWriter, r *http.Request) {
 		Role:   "owner",
 	}); err != nil {
 		slog.Error("add org owner", "error", err, "org_id", org.ID, "user_id", claims.UserID)
+		// Roll back the org — an ownerless org is unusable.
+		if delErr := s.db.DeleteOrg(r.Context(), org.ID); delErr != nil {
+			slog.Error("rollback org creation", "error", delErr, "org_id", org.ID)
+		}
+		jsonError(w, "failed to create org", http.StatusInternalServerError)
+		return
 	}
 
 	jsonResponse(w, http.StatusCreated, org)
@@ -90,7 +96,15 @@ func (s *Server) handleDeleteOrg(w http.ResponseWriter, r *http.Request) {
 
 	// Only org owners can delete
 	member, err := s.db.GetOrgMember(r.Context(), org.ID, claims.UserID)
-	if err != nil || member.Role != "owner" {
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "only org owners can delete organizations", http.StatusForbidden)
+			return
+		}
+		jsonError(w, "failed to verify org membership", http.StatusInternalServerError)
+		return
+	}
+	if member.Role != "owner" {
 		jsonError(w, "only org owners can delete organizations", http.StatusForbidden)
 		return
 	}
@@ -144,7 +158,15 @@ func (s *Server) handleAddOrgMember(w http.ResponseWriter, r *http.Request) {
 
 	// Only owners can add members
 	member, err := s.db.GetOrgMember(r.Context(), org.ID, claims.UserID)
-	if err != nil || member.Role != "owner" {
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "only org owners can manage members", http.StatusForbidden)
+			return
+		}
+		jsonError(w, "failed to verify org membership", http.StatusInternalServerError)
+		return
+	}
+	if member.Role != "owner" {
 		jsonError(w, "only org owners can manage members", http.StatusForbidden)
 		return
 	}
@@ -202,7 +224,15 @@ func (s *Server) handleRemoveOrgMember(w http.ResponseWriter, r *http.Request) {
 
 	// Only owners can remove members
 	member, err := s.db.GetOrgMember(r.Context(), org.ID, claims.UserID)
-	if err != nil || member.Role != "owner" {
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "only org owners can manage members", http.StatusForbidden)
+			return
+		}
+		jsonError(w, "failed to verify org membership", http.StatusInternalServerError)
+		return
+	}
+	if member.Role != "owner" {
 		jsonError(w, "only org owners can manage members", http.StatusForbidden)
 		return
 	}

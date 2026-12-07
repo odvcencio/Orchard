@@ -12,29 +12,101 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	gitdiff "github.com/odvcencio/graft/pkg/diff"
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/pqc"
 	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/internal/models"
 )
 
-type WebhookService struct {
-	db     database.DB
-	client *http.Client
+type webhookDB interface {
+	database.WebhookStore
+	database.RepoStore
 }
 
-func NewWebhookService(db database.DB) *WebhookService {
+type WebhookService struct {
+	db     webhookDB
+	client *http.Client
+	pqcMu  sync.RWMutex
+	pqcKey *pqc.HybridPrivateKey
+}
+
+const (
+	webhookJobStatusQueued     = "queued"
+	webhookJobStatusInProgress = "in_progress"
+	webhookJobStatusDelivered  = "delivered"
+	webhookJobStatusFailed     = "failed"
+	webhookMaxAttempts         = 3
+)
+
+func NewWebhookService(db webhookDB) *WebhookService {
+	pqcKey, _, _ := pqc.GenerateHybridKeypair()
 	return &WebhookService{
 		db: db,
 		client: &http.Client{
-			Timeout: 5 * time.Second,
+			Timeout:   5 * time.Second,
+			Transport: pqc.NewHTTPRoundTripper(),
 		},
+		pqcKey: pqcKey,
 	}
+}
+
+// InitPQCKey loads a persisted webhook PQC signing key from keyPath, or
+// generates and persists one atomically (mode 0600) so webhook receivers can
+// pin Orchard's FIPS 204 Hybrid Ed25519 + ML-DSA-65 public key across restarts.
+func (s *WebhookService) InitPQCKey(keyPath string) error {
+	if strings.TrimSpace(keyPath) == "" {
+		return nil
+	}
+	if data, err := os.ReadFile(keyPath); err == nil {
+		if key, parseErr := pqc.ParsePrivateKeyPEM(data); parseErr == nil {
+			s.pqcMu.Lock()
+			s.pqcKey = key
+			s.pqcMu.Unlock()
+			return nil
+		}
+	}
+	key, _, err := pqc.GenerateHybridKeypair()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err == nil {
+		_ = os.WriteFile(keyPath, key.MarshalPEM(), 0o600)
+	}
+	s.pqcMu.Lock()
+	s.pqcKey = key
+	s.pqcMu.Unlock()
+	return nil
+}
+
+// PQCPublicKeyLine returns Orchard's webhook PQC public key in authorized_keys format.
+func (s *WebhookService) PQCPublicKeyLine() string {
+	s.pqcMu.RLock()
+	k := s.pqcKey
+	s.pqcMu.RUnlock()
+	if k == nil {
+		return ""
+	}
+	return strings.TrimSpace(string(k.Public().MarshalAuthorized()))
+}
+
+// PQCFingerprint returns the PQC-SHA256 fingerprint of Orchard's webhook signing key.
+func (s *WebhookService) PQCFingerprint() string {
+	s.pqcMu.RLock()
+	k := s.pqcKey
+	s.pqcMu.RUnlock()
+	if k == nil {
+		return ""
+	}
+	return k.Public().Fingerprint()
 }
 
 func (s *WebhookService) CreateWebhook(ctx context.Context, hook *models.Webhook) error {
@@ -141,6 +213,7 @@ func (s *WebhookService) EmitPullRequestEvent(ctx context.Context, repoID int64,
 			"title":         pr.Title,
 			"body":          pr.Body,
 			"state":         pr.State,
+			"is_draft":      pr.IsDraft,
 			"author_id":     pr.AuthorID,
 			"author_name":   pr.AuthorName,
 			"source_branch": pr.SourceBranch,
@@ -165,8 +238,7 @@ func (s *WebhookService) EmitPullRequestEvent(ctx context.Context, repoID int64,
 	if err != nil {
 		return err
 	}
-	_, err = s.emitRepoEvent(ctx, repoID, "pull_request", body)
-	return err
+	return s.enqueueRepoEvent(ctx, repoID, "pull_request", body)
 }
 
 type prEntityChangeSummary struct {
@@ -285,6 +357,47 @@ func (s *WebhookService) computePREntityChanges(ctx context.Context, repoID int6
 	return summary, nil
 }
 
+// PushRefUpdate describes a single ref change in a push event.
+type PushRefUpdate struct {
+	Name string `json:"name"`
+	Old  string `json:"old"`
+	New  string `json:"new"`
+}
+
+// EmitPushEvent enqueues a "push" webhook delivery for all active webhooks
+// subscribed to the push (or wildcard) event on the given repo.
+// pusherUsername and pusherUserID identify who performed the push.
+// refs lists the ref updates that occurred.
+func (s *WebhookService) EmitPushEvent(ctx context.Context, repoID int64, owner, repoName, pusherUsername string, pusherUserID int64, refs []PushRefUpdate) error {
+	type repoInfo struct {
+		Owner string `json:"owner"`
+		Name  string `json:"name"`
+	}
+	type pusherInfo struct {
+		Username string `json:"username"`
+		UserID   int64  `json:"user_id"`
+	}
+	payload := struct {
+		Hook   string          `json:"hook"`
+		Repo   repoInfo        `json:"repo"`
+		Pusher pusherInfo      `json:"pusher"`
+		Refs   []PushRefUpdate `json:"refs"`
+	}{
+		Hook:   "post-receive",
+		Repo:   repoInfo{Owner: owner, Name: repoName},
+		Pusher: pusherInfo{Username: pusherUsername, UserID: pusherUserID},
+		Refs:   refs,
+	}
+	if payload.Refs == nil {
+		payload.Refs = []PushRefUpdate{}
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return err
+	}
+	return s.enqueueRepoEvent(ctx, repoID, "push", body)
+}
+
 func (s *WebhookService) EmitIssueEvent(ctx context.Context, repoID int64, action string, number int, title, body, state string) error {
 	payload := map[string]any{
 		"action": action,
@@ -300,16 +413,14 @@ func (s *WebhookService) EmitIssueEvent(ctx context.Context, repoID int64, actio
 	if err != nil {
 		return err
 	}
-	_, err = s.emitRepoEvent(ctx, repoID, "issues", data)
-	return err
+	return s.enqueueRepoEvent(ctx, repoID, "issues", data)
 }
 
-func (s *WebhookService) emitRepoEvent(ctx context.Context, repoID int64, event string, body []byte) ([]*models.WebhookDelivery, error) {
+func (s *WebhookService) enqueueRepoEvent(ctx context.Context, repoID int64, event string, body []byte) error {
 	hooks, err := s.db.ListWebhooks(ctx, repoID)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	var deliveries []*models.WebhookDelivery
 	for i := range hooks {
 		h := hooks[i]
 		if !h.Active {
@@ -318,78 +429,42 @@ func (s *WebhookService) emitRepoEvent(ctx context.Context, repoID int64, event 
 		if !webhookEventMatches(h.EventsCSV, event) {
 			continue
 		}
-		d, err := s.deliverWithRetry(ctx, &h, event, body, nil)
-		if err != nil {
-			// Keep dispatching to other webhooks.
-			continue
+		if err := s.enqueueWebhookDelivery(ctx, &h, event, body, nil); err != nil {
+			return err
 		}
-		deliveries = append(deliveries, d)
 	}
-	return deliveries, nil
+	return nil
+}
+
+func (s *WebhookService) enqueueWebhookDelivery(ctx context.Context, hook *models.Webhook, event string, body []byte, redeliveryOf *int64) error {
+	job := &models.WebhookDeliveryJob{
+		RepoID:         hook.RepoID,
+		WebhookID:      hook.ID,
+		Event:          event,
+		DeliveryUID:    randomDeliveryUID(),
+		RequestBody:    string(body),
+		RedeliveryOfID: redeliveryOf,
+		Status:         webhookJobStatusQueued,
+		MaxAttempts:    webhookMaxAttempts,
+		NextAttemptAt:  time.Now().UTC(),
+	}
+	return s.db.EnqueueWebhookDeliveryJob(ctx, job)
 }
 
 func (s *WebhookService) deliverWithRetry(ctx context.Context, hook *models.Webhook, event string, body []byte, redeliveryOf *int64) (*models.WebhookDelivery, error) {
-	const maxAttempts = 3
 	deliveryUID := randomDeliveryUID()
 	var last *models.WebhookDelivery
 
-	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		start := time.Now()
-		statusCode := 0
-		respBody := ""
-		errText := ""
-		success := false
-
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook.URL, bytes.NewReader(body))
-		if err != nil {
-			errText = err.Error()
-		} else {
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("User-Agent", "orchard-webhook/1.0")
-			req.Header.Set("X-Orchard-Event", event)
-			req.Header.Set("X-Orchard-Delivery", deliveryUID)
-			if hook.Secret != "" {
-				req.Header.Set("X-Hub-Signature-256", signBody(hook.Secret, body))
-			}
-
-			resp, err := s.client.Do(req)
-			if err != nil {
-				errText = err.Error()
-			} else {
-				statusCode = resp.StatusCode
-				respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
-				resp.Body.Close()
-				respBody = string(respBytes)
-				success = statusCode >= 200 && statusCode < 300
-				if !success && errText == "" {
-					errText = fmt.Sprintf("unexpected status code %d", statusCode)
-				}
-			}
+	for attempt := 1; attempt <= webhookMaxAttempts; attempt++ {
+		delivery, err := s.deliverAttempt(ctx, hook, event, body, deliveryUID, attempt, redeliveryOf)
+		if delivery != nil {
+			last = delivery
 		}
-
-		delivery := &models.WebhookDelivery{
-			RepoID:         hook.RepoID,
-			WebhookID:      hook.ID,
-			Event:          event,
-			DeliveryUID:    deliveryUID,
-			Attempt:        attempt,
-			StatusCode:     statusCode,
-			Success:        success,
-			Error:          errText,
-			RequestBody:    string(body),
-			ResponseBody:   respBody,
-			DurationMS:     time.Since(start).Milliseconds(),
-			RedeliveryOfID: redeliveryOf,
-		}
-		if err := s.db.CreateWebhookDelivery(ctx, delivery); err != nil {
-			return nil, err
-		}
-		last = delivery
-		if success {
+		if err == nil {
 			return delivery, nil
 		}
-		if attempt < maxAttempts {
-			time.Sleep(time.Duration(1<<uint(attempt-1)) * time.Second)
+		if attempt < webhookMaxAttempts {
+			time.Sleep(webhookRetryDelay(attempt))
 		}
 	}
 
@@ -397,6 +472,79 @@ func (s *WebhookService) deliverWithRetry(ctx context.Context, hook *models.Webh
 		return nil, fmt.Errorf("delivery failed")
 	}
 	return last, fmt.Errorf("delivery failed after retries: %s", last.Error)
+}
+
+func (s *WebhookService) deliverAttempt(ctx context.Context, hook *models.Webhook, event string, body []byte, deliveryUID string, attempt int, redeliveryOf *int64) (*models.WebhookDelivery, error) {
+	start := time.Now()
+	statusCode := 0
+	respBody := ""
+	errText := ""
+	success := false
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, hook.URL, bytes.NewReader(body))
+	if err != nil {
+		errText = err.Error()
+	} else {
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("User-Agent", "orchard-webhook/1.0")
+		req.Header.Set("X-Orchard-Event", event)
+		req.Header.Set("X-Orchard-Delivery", deliveryUID)
+		if hook.Secret != "" {
+			req.Header.Set("X-Hub-Signature-256", signBody(hook.Secret, body))
+		}
+		s.pqcMu.RLock()
+		pqcKey := s.pqcKey
+		s.pqcMu.RUnlock()
+		if pqcKey != nil {
+			if pqcSig, sigErr := pqcKey.Sign(body); sigErr == nil {
+				req.Header.Set("X-Orchard-Signature-PQC", pqcSig)
+				req.Header.Set("X-Orchard-Signature-PQC-Fingerprint", pqcKey.Public().Fingerprint())
+			}
+		}
+
+		resp, err := s.client.Do(req)
+		if err != nil {
+			errText = err.Error()
+		} else {
+			statusCode = resp.StatusCode
+			respBytes, _ := io.ReadAll(io.LimitReader(resp.Body, 32*1024))
+			resp.Body.Close()
+			respBody = string(respBytes)
+			success = statusCode >= 200 && statusCode < 300
+			if !success && errText == "" {
+				errText = fmt.Sprintf("unexpected status code %d", statusCode)
+			}
+		}
+	}
+
+	delivery := &models.WebhookDelivery{
+		RepoID:         hook.RepoID,
+		WebhookID:      hook.ID,
+		Event:          event,
+		DeliveryUID:    deliveryUID,
+		Attempt:        attempt,
+		StatusCode:     statusCode,
+		Success:        success,
+		Error:          errText,
+		RequestBody:    string(body),
+		ResponseBody:   respBody,
+		DurationMS:     time.Since(start).Milliseconds(),
+		RedeliveryOfID: redeliveryOf,
+	}
+	if err := s.db.CreateWebhookDelivery(ctx, delivery); err != nil {
+		return nil, err
+	}
+	if success {
+		return delivery, nil
+	}
+	return delivery, fmt.Errorf("delivery failed: %s", errText)
+}
+
+func webhookRetryDelay(attempt int) time.Duration {
+	if attempt <= 0 {
+		return time.Second
+	}
+	return time.Duration(1<<uint(attempt-1)) * time.Second
 }
 
 func normalizeWebhookEvents(events []string) []string {

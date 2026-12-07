@@ -2,9 +2,11 @@ package gotstore
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/odvcencio/graft/pkg/object"
 )
@@ -54,7 +56,23 @@ func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Has
 	lockPath := path + ".lock"
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
 	if err != nil {
-		return fmt.Errorf("acquire ref lock %s: %w", lockPath, err)
+		// Check if the existing lock file is stale (older than 5 minutes).
+		info, statErr := os.Stat(lockPath)
+		if statErr != nil {
+			return fmt.Errorf("acquire ref lock %s: %w", lockPath, err)
+		}
+		if time.Since(info.ModTime()) < 5*time.Minute {
+			return fmt.Errorf("acquire ref lock %s: %w", lockPath, err)
+		}
+		log.Printf("WARNING: breaking stale ref lock %s (last modified %s)", lockPath, info.ModTime())
+		if removeErr := os.Remove(lockPath); removeErr != nil {
+			return fmt.Errorf("remove stale ref lock %s: %w", lockPath, removeErr)
+		}
+		// Retry once after removing the stale lock.
+		f, err = os.OpenFile(lockPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return fmt.Errorf("acquire ref lock %s after stale removal: %w", lockPath, err)
+		}
 	}
 	current, err := r.getNoErrNotExist(name)
 	if err != nil {

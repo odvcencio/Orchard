@@ -1,0 +1,22 @@
+rule AllowUnprotectedTagAction priority 1 {
+    when {
+        tag.is_protected == false
+    }
+    then AllowProtectedTagAction {}
+}
+
+rule AllowProtectedTagUpdate priority 2 {
+    when {
+        request.operation == "update"
+        and tag.allow_update == true
+    }
+    then AllowProtectedTagAction {}
+}
+
+rule AllowProtectedTagDelete priority 3 {
+    when {
+        request.operation == "delete"
+        and tag.allow_delete == true
+    }
+    then AllowProtectedTagAction {}
+}

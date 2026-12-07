@@ -65,20 +65,32 @@ type sshBootstrapTokenPayload struct {
 
 func (s *Server) handleRequestMagicLink(w http.ResponseWriter, r *http.Request) {
 	var req struct {
-		Email string `json:"email"`
+		Email      string `json:"email"`
+		Identifier string `json:"identifier"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		jsonError(w, "invalid request body", http.StatusBadRequest)
 		return
 	}
-	email := strings.TrimSpace(strings.ToLower(req.Email))
-	if email == "" {
+	lookup := strings.TrimSpace(req.Email)
+	if lookup == "" {
+		lookup = strings.TrimSpace(req.Identifier)
+	}
+	if lookup == "" {
 		jsonError(w, "email is required", http.StatusBadRequest)
 		return
 	}
 
 	resp := map[string]any{"sent": true}
-	user, err := s.db.GetUserByEmail(r.Context(), email)
+	var (
+		user *models.User
+		err  error
+	)
+	if strings.Contains(lookup, "@") {
+		user, err = s.db.GetUserByEmail(r.Context(), strings.ToLower(lookup))
+	} else {
+		user, err = s.db.GetUserByUsername(r.Context(), lookup)
+	}
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			// Avoid user enumeration.
@@ -89,15 +101,24 @@ func (s *Server) handleRequestMagicLink(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	token, expires, err := s.issueMagicLinkToken(r.Context(), user)
+	email := strings.TrimSpace(strings.ToLower(user.Email))
+
+	token, _, err := s.issueMagicLinkToken(r.Context(), user)
 	if err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	// Until outbound email delivery is integrated, expose token for first-party UI.
-	resp["token"] = token
-	resp["expires_at"] = expires
+	if s.emailSvc.Enabled() {
+		loginURL := fmt.Sprintf("%s/login?token=%s", s.baseURL, token)
+		if err := s.emailSvc.MagicLink(r.Context(), email, loginURL); err != nil {
+			slog.Error("send magic link email", "error", err, "email", email)
+			// Fall through — expose token so login still works.
+		}
+	} else {
+		// No email transport: expose token so dev/test environments can complete the flow.
+		resp["token"] = token
+	}
 	slog.Info("magic link issued", "user_id", user.ID, "email", email)
 	jsonResponse(w, http.StatusOK, resp)
 }
@@ -142,11 +163,29 @@ func (s *Server) handleVerifyMagicLink(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	jwtToken, err := s.authSvc.GenerateToken(user.ID, user.Username)
+	if err := s.db.MarkEmailVerified(r.Context(), user.ID); err != nil {
+		slog.Error("mark email verified", "error", err, "user_id", user.ID)
+	} else {
+		user.EmailVerified = true
+		now := time.Now().UTC()
+		user.EmailVerifiedAt = &now
+	}
+
+	jwtToken, err := s.issueUserSessionToken(r.Context(), user)
 	if err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+
+	slog.Info("audit",
+		"event", "auth_login_magic_link",
+		"user_id", user.ID,
+		"username", user.Username,
+		"ip", s.clientIPResolver.auditIP(r),
+		"user_agent", r.UserAgent(),
+	)
+
+	setSessionCookie(w, jwtToken, int(userSessionTTL.Seconds()))
 	jsonResponse(w, http.StatusOK, tokenResponse{Token: jwtToken, User: user})
 }
 
@@ -285,11 +324,22 @@ func (s *Server) handleSSHVerify(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	jwtToken, err := s.authSvc.GenerateToken(user.ID, user.Username)
+	jwtToken, err := s.issueUserSessionToken(r.Context(), user)
 	if err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+
+	slog.Info("audit",
+		"event", "auth_login_ssh",
+		"user_id", user.ID,
+		"username", user.Username,
+		"fingerprint", challenge.Fingerprint,
+		"ip", s.clientIPResolver.auditIP(r),
+		"user_agent", r.UserAgent(),
+	)
+
+	setSessionCookie(w, jwtToken, int(userSessionTTL.Seconds()))
 	jsonResponse(w, http.StatusOK, tokenResponse{Token: jwtToken, User: user})
 }
 
@@ -339,27 +389,41 @@ func (s *Server) handleBootstrapSSH(w http.ResponseWriter, r *http.Request) {
 		jsonError(w, "username, name, public_key, and bootstrap_token are required", http.StatusBadRequest)
 		return
 	}
-	payload, err := verifySSHBootstrapToken(req.BootstrapToken, s.bootstrapSSHToken, time.Now().UTC())
-	if err != nil {
-		jsonError(w, "invalid bootstrap token", http.StatusUnauthorized)
-		return
-	}
 	requestedUsername := strings.TrimSpace(req.Username)
-	if payload.Username != requestedUsername {
-		jsonError(w, "invalid bootstrap request", http.StatusUnauthorized)
-		return
-	}
-	user, err := s.db.GetUserByID(r.Context(), payload.UserID)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
+
+	// Try minted bootstrap token first, fall back to raw server secret
+	// for admin bootstrapping (e.g., first SSH key registration).
+	var user *models.User
+	payload, err := verifySSHBootstrapToken(req.BootstrapToken, s.bootstrapSSHToken, time.Now().UTC())
+	if err == nil {
+		if payload.Username != requestedUsername {
 			jsonError(w, "invalid bootstrap request", http.StatusUnauthorized)
 			return
 		}
-		jsonError(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	if user.Username != requestedUsername {
-		jsonError(w, "invalid bootstrap request", http.StatusUnauthorized)
+		u, err := s.db.GetUserByID(r.Context(), payload.UserID)
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				jsonError(w, "invalid bootstrap request", http.StatusUnauthorized)
+				return
+			}
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		if u.Username != requestedUsername {
+			jsonError(w, "invalid bootstrap request", http.StatusUnauthorized)
+			return
+		}
+		user = u
+	} else if strings.TrimSpace(req.BootstrapToken) == s.bootstrapSSHToken {
+		// Raw server secret: look up user by username directly.
+		u, err := s.db.GetUserByUsername(r.Context(), requestedUsername)
+		if err != nil {
+			jsonError(w, "user not found", http.StatusUnauthorized)
+			return
+		}
+		user = u
+	} else {
+		jsonError(w, "invalid bootstrap token", http.StatusUnauthorized)
 		return
 	}
 	keys, err := s.db.ListSSHKeys(r.Context(), user.ID)
@@ -378,18 +442,19 @@ func (s *Server) handleBootstrapSSH(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		if strings.Contains(strings.ToLower(err.Error()), "required") || strings.Contains(strings.ToLower(err.Error()), "invalid ssh public key") {
-			jsonError(w, err.Error(), http.StatusBadRequest)
+			jsonError(w, "invalid SSH key", http.StatusBadRequest)
 			return
 		}
 		jsonError(w, "key already exists", http.StatusConflict)
 		return
 	}
 
-	jwtToken, err := s.authSvc.GenerateToken(user.ID, user.Username)
+	jwtToken, err := s.issueUserSessionToken(r.Context(), user)
 	if err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+	setSessionCookie(w, jwtToken, int(userSessionTTL.Seconds()))
 	jsonResponse(w, http.StatusOK, map[string]any{
 		"token": jwtToken,
 		"user":  user,
@@ -416,7 +481,8 @@ func (s *Server) handleBeginWebAuthnRegistration(w http.ResponseWriter, r *http.
 
 	options, sessionData, err := s.passkey.BeginRegistration(waUser, webauthn.WithResidentKeyRequirement(protocol.ResidentKeyRequirementPreferred))
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusBadRequest)
+		slog.Error("webauthn begin registration", "error", err, "user_id", claims.UserID)
+		jsonError(w, "failed to start passkey registration", http.StatusBadRequest)
 		return
 	}
 	if sessionData.Expires.IsZero() {
@@ -520,6 +586,11 @@ func (s *Server) handleFinishWebAuthnRegistration(w http.ResponseWriter, r *http
 	jsonResponse(w, http.StatusCreated, map[string]any{"credential_id": credID})
 }
 
+type discoverableWebAuthnSession struct {
+	SessionData webauthn.SessionData `json:"d"`
+	ExpiresAt   int64                `json:"e"`
+}
+
 func (s *Server) handleBeginWebAuthnLogin(w http.ResponseWriter, r *http.Request) {
 	if s.passkey == nil {
 		jsonError(w, "webauthn is not configured", http.StatusServiceUnavailable)
@@ -528,13 +599,38 @@ func (s *Server) handleBeginWebAuthnLogin(w http.ResponseWriter, r *http.Request
 	var req struct {
 		Username string `json:"username"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		jsonError(w, "invalid request body", http.StatusBadRequest)
-		return
+	if r.Body != nil {
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+			jsonError(w, "invalid request body", http.StatusBadRequest)
+			return
+		}
 	}
 	username := strings.TrimSpace(req.Username)
 	if username == "" {
-		jsonError(w, "username is required", http.StatusBadRequest)
+		// Discoverable 1-tap passkey login (no username required).
+		options, sessionData, err := s.passkey.BeginDiscoverableLogin()
+		if err != nil {
+			slog.Error("webauthn begin discoverable login", "error", err)
+			jsonError(w, "failed to start passkey login", http.StatusBadRequest)
+			return
+		}
+		exp := sessionData.Expires
+		if exp.IsZero() {
+			exp = time.Now().Add(webauthnSessionTTL).UTC()
+			sessionData.Expires = exp
+		}
+		signed, err := s.signOAuthPayload(discoverableWebAuthnSession{
+			SessionData: *sessionData,
+			ExpiresAt:   exp.Unix(),
+		})
+		if err != nil {
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		jsonResponse(w, http.StatusOK, map[string]any{
+			"session_id": "disc." + signed,
+			"options":    options,
+		})
 		return
 	}
 	user, err := s.db.GetUserByUsername(r.Context(), username)
@@ -558,7 +654,8 @@ func (s *Server) handleBeginWebAuthnLogin(w http.ResponseWriter, r *http.Request
 
 	options, sessionData, err := s.passkey.BeginLogin(waUser)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusBadRequest)
+		slog.Error("webauthn begin login", "error", err, "user_id", user.ID)
+		jsonError(w, "failed to start passkey login", http.StatusBadRequest)
 		return
 	}
 	if sessionData.Expires.IsZero() {
@@ -604,39 +701,80 @@ func (s *Server) handleFinishWebAuthnLogin(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	sessionRec, err := s.db.ConsumeWebAuthnSession(r.Context(), strings.TrimSpace(req.SessionID), "login", time.Now().UTC())
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			jsonError(w, "invalid or expired session", http.StatusUnauthorized)
-			return
-		}
-		jsonError(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	user, err := s.db.GetUserByID(r.Context(), sessionRec.UserID)
-	if err != nil {
-		jsonError(w, "invalid credentials", http.StatusUnauthorized)
-		return
-	}
-	waUser, err := s.loadWebAuthnUser(r.Context(), user)
-	if err != nil {
-		jsonError(w, "internal error", http.StatusInternalServerError)
-		return
-	}
-	var sessionData webauthn.SessionData
-	if err := json.Unmarshal([]byte(sessionRec.DataJSON), &sessionData); err != nil {
-		jsonError(w, "invalid session data", http.StatusInternalServerError)
-		return
-	}
 	parsed, err := protocol.ParseCredentialRequestResponseBytes(req.Credential)
 	if err != nil {
 		jsonError(w, "invalid credential response", http.StatusBadRequest)
 		return
 	}
-	credential, err := s.passkey.ValidateLogin(waUser, sessionData, parsed)
-	if err != nil {
-		jsonError(w, "passkey verification failed", http.StatusUnauthorized)
-		return
+
+	sessionID := strings.TrimSpace(req.SessionID)
+	var (
+		user       *models.User
+		credential *webauthn.Credential
+	)
+
+	if strings.HasPrefix(sessionID, "disc.") {
+		var disc discoverableWebAuthnSession
+		if err := s.verifyOAuthPayload(strings.TrimPrefix(sessionID, "disc."), &disc); err != nil || time.Now().Unix() > disc.ExpiresAt {
+			jsonError(w, "invalid or expired session", http.StatusUnauthorized)
+			return
+		}
+		var resolvedUser *models.User
+		handler := func(rawID, userHandle []byte) (webauthn.User, error) {
+			var u *models.User
+			if len(userHandle) > 0 {
+				if uid, err := strconv.ParseInt(string(userHandle), 10, 64); err == nil && uid > 0 {
+					u, _ = s.db.GetUserByID(r.Context(), uid)
+				}
+			}
+			if u == nil && len(rawID) > 0 {
+				credID := base64.RawURLEncoding.EncodeToString(rawID)
+				if rec, err := s.db.GetWebAuthnCredentialByCredentialID(r.Context(), credID); err == nil && rec != nil {
+					u, _ = s.db.GetUserByID(r.Context(), rec.UserID)
+				}
+			}
+			if u == nil {
+				return nil, errors.New("passkey user not found")
+			}
+			resolvedUser = u
+			return s.loadWebAuthnUser(r.Context(), u)
+		}
+		credential, err = s.passkey.ValidateDiscoverableLogin(handler, disc.SessionData, parsed)
+		if err != nil || resolvedUser == nil {
+			jsonError(w, "passkey verification failed", http.StatusUnauthorized)
+			return
+		}
+		user = resolvedUser
+	} else {
+		sessionRec, err := s.db.ConsumeWebAuthnSession(r.Context(), sessionID, "login", time.Now().UTC())
+		if err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				jsonError(w, "invalid or expired session", http.StatusUnauthorized)
+				return
+			}
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		user, err = s.db.GetUserByID(r.Context(), sessionRec.UserID)
+		if err != nil {
+			jsonError(w, "invalid credentials", http.StatusUnauthorized)
+			return
+		}
+		waUser, err := s.loadWebAuthnUser(r.Context(), user)
+		if err != nil {
+			jsonError(w, "internal error", http.StatusInternalServerError)
+			return
+		}
+		var sessionData webauthn.SessionData
+		if err := json.Unmarshal([]byte(sessionRec.DataJSON), &sessionData); err != nil {
+			jsonError(w, "invalid session data", http.StatusInternalServerError)
+			return
+		}
+		credential, err = s.passkey.ValidateLogin(waUser, sessionData, parsed)
+		if err != nil {
+			jsonError(w, "passkey verification failed", http.StatusUnauthorized)
+			return
+		}
 	}
 	credRaw, err := json.Marshal(credential)
 	if err != nil {
@@ -653,11 +791,21 @@ func (s *Server) handleFinishWebAuthnLogin(w http.ResponseWriter, r *http.Reques
 		slog.Warn("update webauthn credential", "error", err, "user_id", user.ID)
 	}
 
-	jwtToken, err := s.authSvc.GenerateToken(user.ID, user.Username)
+	jwtToken, err := s.issueUserSessionToken(r.Context(), user)
 	if err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
+
+	slog.Info("audit",
+		"event", "auth_login_passkey",
+		"user_id", user.ID,
+		"username", user.Username,
+		"ip", s.clientIPResolver.auditIP(r),
+		"user_agent", r.UserAgent(),
+	)
+
+	setSessionCookie(w, jwtToken, int(userSessionTTL.Seconds()))
 	jsonResponse(w, http.StatusOK, tokenResponse{Token: jwtToken, User: user})
 }
 

@@ -11,18 +11,26 @@ import (
 )
 
 type addCollaboratorRequest struct {
-	Username string `json:"username"`
-	Role     string `json:"role"` // "read", "write", "admin"
+	Username          string `json:"username"`
+	Role              string `json:"role"` // "read", "write", "admin", "custom"
+	CanPush           *bool  `json:"can_push,omitempty"`
+	CanMerge          *bool  `json:"can_merge,omitempty"`
+	CanManageIssues   *bool  `json:"can_manage_issues,omitempty"`
+	CanManageSettings *bool  `json:"can_manage_settings,omitempty"`
 }
 
 type collaboratorResponse struct {
-	UserID   int64  `json:"user_id"`
-	Username string `json:"username"`
-	Role     string `json:"role"`
+	UserID            int64  `json:"user_id"`
+	Username          string `json:"username"`
+	Role              string `json:"role"`
+	CanPush           bool   `json:"can_push"`
+	CanMerge          bool   `json:"can_merge"`
+	CanManageIssues   bool   `json:"can_manage_issues"`
+	CanManageSettings bool   `json:"can_manage_settings"`
 }
 
 func (s *Server) handleAddCollaborator(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -39,10 +47,12 @@ func (s *Server) handleAddCollaborator(w http.ResponseWriter, r *http.Request) {
 	}
 	role := strings.ToLower(strings.TrimSpace(req.Role))
 	if role == "" {
-		role = "read"
+		role = models.CollaboratorRoleRead
 	}
-	if role != "read" && role != "write" && role != "admin" {
-		jsonError(w, "role must be one of read, write, admin", http.StatusBadRequest)
+	switch role {
+	case models.CollaboratorRoleRead, models.CollaboratorRoleWrite, models.CollaboratorRoleAdmin, models.CollaboratorRoleCustom:
+	default:
+		jsonError(w, "role must be one of read, write, admin, custom", http.StatusBadRequest)
 		return
 	}
 
@@ -56,20 +66,45 @@ func (s *Server) handleAddCollaborator(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	c := &models.Collaborator{RepoID: repo.ID, UserID: user.ID, Role: role}
+	perms := models.CollaboratorPermissionsForRole(role)
+	if req.CanPush != nil {
+		perms.CanPush = *req.CanPush
+	}
+	if req.CanMerge != nil {
+		perms.CanMerge = *req.CanMerge
+	}
+	if req.CanManageIssues != nil {
+		perms.CanManageIssues = *req.CanManageIssues
+	}
+	if req.CanManageSettings != nil {
+		perms.CanManageSettings = *req.CanManageSettings
+	}
+	c := &models.Collaborator{
+		RepoID:            repo.ID,
+		UserID:            user.ID,
+		Role:              models.InferCollaboratorRole(perms),
+		CanPush:           perms.CanPush,
+		CanMerge:          perms.CanMerge,
+		CanManageIssues:   perms.CanManageIssues,
+		CanManageSettings: perms.CanManageSettings,
+	}
 	if err := s.db.AddCollaborator(r.Context(), c); err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	jsonResponse(w, http.StatusCreated, collaboratorResponse{
-		UserID:   user.ID,
-		Username: user.Username,
-		Role:     role,
+		UserID:            user.ID,
+		Username:          user.Username,
+		Role:              c.Role,
+		CanPush:           c.CanPush,
+		CanMerge:          c.CanMerge,
+		CanManageIssues:   c.CanManageIssues,
+		CanManageSettings: c.CanManageSettings,
 	})
 }
 
 func (s *Server) handleListCollaborators(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, false)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -82,23 +117,37 @@ func (s *Server) handleListCollaborators(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	userIDs := make([]int64, len(collabs))
+	for i, c := range collabs {
+		userIDs[i] = c.UserID
+	}
+	users, err := s.db.GetUsersByIDs(r.Context(), userIDs)
+	if err != nil {
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
 	resp := make([]collaboratorResponse, 0, len(collabs))
 	for _, c := range collabs {
-		u, err := s.db.GetUserByID(r.Context(), c.UserID)
-		if err != nil {
+		u, ok := users[c.UserID]
+		if !ok {
 			continue
 		}
 		resp = append(resp, collaboratorResponse{
-			UserID:   c.UserID,
-			Username: u.Username,
-			Role:     c.Role,
+			UserID:            c.UserID,
+			Username:          u.Username,
+			Role:              c.Role,
+			CanPush:           c.CanPush,
+			CanMerge:          c.CanMerge,
+			CanManageIssues:   c.CanManageIssues,
+			CanManageSettings: c.CanManageSettings,
 		})
 	}
 	jsonResponse(w, http.StatusOK, resp)
 }
 
 func (s *Server) handleRemoveCollaborator(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}

@@ -5,7 +5,6 @@ import (
 	"bytes"
 	"fmt"
 	"path"
-	"sort"
 	"strings"
 )
 
@@ -169,40 +168,6 @@ func (c *graftOwnersConfig) ownersForChange(ch ownerEntityChange) []ownerRef {
 		}
 	}
 	return owners
-}
-
-func (c *graftOwnersConfig) resolveOwners(owners []ownerRef) (resolvedUsers []string, unresolvedTeams []string) {
-	userSet := make(map[string]struct{}, len(owners))
-	teamSet := make(map[string]struct{})
-	for _, owner := range owners {
-		switch owner.kind {
-		case ownerUser:
-			userSet[owner.value] = struct{}{}
-		case ownerTeam:
-			members, ok := c.teams[owner.value]
-			if !ok || len(members) == 0 {
-				teamSet[owner.value] = struct{}{}
-				continue
-			}
-			for _, m := range members {
-				userSet[m] = struct{}{}
-			}
-		}
-	}
-
-	resolvedUsers = make([]string, 0, len(userSet))
-	for u := range userSet {
-		resolvedUsers = append(resolvedUsers, u)
-	}
-	sort.Strings(resolvedUsers)
-
-	unresolvedTeams = make([]string, 0, len(teamSet))
-	for t := range teamSet {
-		unresolvedTeams = append(unresolvedTeams, t)
-	}
-	sort.Strings(unresolvedTeams)
-
-	return resolvedUsers, unresolvedTeams
 }
 
 func selectorMatches(selector string, ch ownerEntityChange) bool {

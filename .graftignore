@@ -1,0 +1,29 @@
+# Build artifacts
+.next/
+node_modules/
+dist/
+
+# Binaries
+/orchard
+/orchard-mcp
+/orchard-static
+/graft-static
+*.exe
+*.wasm
+!frontend/public/orchard.wasm
+
+# Data and config
+.env
+*.db
+*.sqlite
+data/
+.validate-stack.env
+.superpowers/
+.claude/settings.local.json
+
+# Frontend build cache
+frontend/.next/
+frontend/node_modules/
+frontend/dist/
+frontend/next-env.d.ts
+tsconfig.tsbuildinfo

@@ -21,10 +21,13 @@ import (
 
 var validRepoName = regexp.MustCompile(`^[a-zA-Z0-9._-]+$`)
 
+var ErrRepositoryNameConflict = errors.New("repository name already exists")
+
 type RepoService struct {
 	db              database.DB
 	storagePath     string // root path for all repo storage
 	copyDirectoryFn func(src, dst string) error
+	removeAllFn     func(path string) error
 }
 
 func NewRepoService(db database.DB, storagePath string) *RepoService {
@@ -32,6 +35,7 @@ func NewRepoService(db database.DB, storagePath string) *RepoService {
 		db:              db,
 		storagePath:     storagePath,
 		copyDirectoryFn: copyDirectory,
+		removeAllFn:     os.RemoveAll,
 	}
 }
 
@@ -39,9 +43,26 @@ func (s *RepoService) StoragePath() string {
 	return s.storagePath
 }
 
+func (s *RepoService) StoragePathForRepo(ctx context.Context, repo *models.Repository) string {
+	if repo == nil {
+		return ""
+	}
+	if repo.StoragePath == "" || repo.StoragePath == "pending" {
+		return s.resolveStoragePath(ctx, repo)
+	}
+	return repo.StoragePath
+}
+
 func (s *RepoService) Create(ctx context.Context, ownerID int64, name, description string, isPrivate bool, initializeWithReadme ...bool) (*models.Repository, error) {
 	if !validRepoName.MatchString(name) {
 		return nil, fmt.Errorf("invalid repository name: %q", name)
+	}
+	owner, err := s.db.GetUserByID(ctx, ownerID)
+	if err != nil {
+		return nil, fmt.Errorf("get repo owner: %w", err)
+	}
+	if err := s.ensureRepositoryPathAvailable(ctx, owner.Username, name, 0); err != nil {
+		return nil, err
 	}
 
 	repo := &models.Repository{
@@ -51,6 +72,7 @@ func (s *RepoService) Create(ctx context.Context, ownerID int64, name, descripti
 		DefaultBranch: "main",
 		IsPrivate:     isPrivate,
 	}
+	database.SetRepositoryDefaults(repo)
 
 	// Storage path will be set after we have the ID, but we need a temp path for creation
 	repo.StoragePath = "pending"
@@ -80,6 +102,45 @@ func (s *RepoService) Create(ctx context.Context, ownerID int64, name, descripti
 	}
 
 	return repo, nil
+}
+
+func (s *RepoService) Update(ctx context.Context, repo *models.Repository) error {
+	if repo == nil {
+		return fmt.Errorf("repo is required")
+	}
+	current, err := s.db.GetRepositoryByID(ctx, repo.ID)
+	if err != nil {
+		return err
+	}
+	repo.OwnerName = current.OwnerName
+	repo.Name = strings.TrimSpace(repo.Name)
+	if repo.Name == "" {
+		return fmt.Errorf("repository name is required")
+	}
+	if !validRepoName.MatchString(repo.Name) {
+		return fmt.Errorf("invalid repository name: %q", repo.Name)
+	}
+	if current.Name != repo.Name {
+		if err := s.ensureRepositoryPathAvailable(ctx, current.OwnerName, repo.Name, repo.ID); err != nil {
+			return err
+		}
+	}
+	if repo.AllowedMergeMethods != nil {
+		methods, err := database.NormalizeAllowedMergeMethods(repo.AllowedMergeMethods, false)
+		if err != nil {
+			return err
+		}
+		repo.AllowedMergeMethods = methods
+	}
+	if repo.DeleteSourceBranchOnMerge == nil {
+		return fmt.Errorf("delete_source_branch_on_merge is required")
+	}
+	if current.Name != repo.Name {
+		if err := s.createRepoPathRedirect(ctx, repo.ID, current.OwnerName, current.Name); err != nil {
+			return err
+		}
+	}
+	return s.db.UpdateRepository(ctx, repo)
 }
 
 func (s *RepoService) initialCommitAuthor(ctx context.Context, ownerID int64) (string, error) {
@@ -192,6 +253,8 @@ func (s *RepoService) Fork(ctx context.Context, sourceRepoID, ownerID int64, req
 		IsPrivate:     sourceRepo.IsPrivate,
 		StoragePath:   "pending",
 	}
+	fork.AllowedMergeMethods = database.CopyRepositoryMergeMethods(sourceRepo.AllowedMergeMethods)
+	fork.DeleteSourceBranchOnMerge = database.BoolPtr(database.BoolValue(sourceRepo.DeleteSourceBranchOnMerge, true))
 	if err := s.db.CreateRepository(ctx, fork); err != nil {
 		return nil, fmt.Errorf("create fork repo: %w", err)
 	}
@@ -236,7 +299,14 @@ func (s *RepoService) Fork(ctx context.Context, sourceRepoID, ownerID int64, req
 }
 
 func (s *RepoService) Get(ctx context.Context, owner, name string) (*models.Repository, error) {
-	return s.db.GetRepository(ctx, owner, name)
+	repo, err := s.db.GetRepository(ctx, owner, name)
+	if err == nil {
+		return repo, nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+	return s.db.GetRepositoryByRedirect(ctx, owner, name)
 }
 
 func (s *RepoService) GetByID(ctx context.Context, id int64) (*models.Repository, error) {
@@ -262,12 +332,74 @@ func (s *RepoService) ListForksPage(ctx context.Context, parentRepoID int64, pag
 }
 
 func (s *RepoService) Delete(ctx context.Context, id int64) error {
-	return s.db.DeleteRepository(ctx, id)
+	repo, err := s.db.GetRepositoryByID(ctx, id)
+	if err != nil {
+		return err
+	}
+
+	storagePath := s.StoragePathForRepo(ctx, repo)
+	if err := s.db.DeleteRepository(ctx, id); err != nil {
+		return err
+	}
+
+	removeAll := s.removeAllFn
+	if removeAll == nil {
+		removeAll = os.RemoveAll
+	}
+	if strings.TrimSpace(storagePath) != "" {
+		if err := removeAll(storagePath); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("remove repository storage %q: %w", storagePath, err)
+		}
+	}
+	return nil
+}
+
+func (s *RepoService) Transfer(ctx context.Context, repoID int64, targetOwnerName string, ownerUserID, ownerOrgID *int64, name string) (*models.Repository, error) {
+	current, err := s.db.GetRepositoryByID(ctx, repoID)
+	if err != nil {
+		return nil, err
+	}
+
+	targetOwnerName = strings.TrimSpace(targetOwnerName)
+	if targetOwnerName == "" {
+		return nil, fmt.Errorf("repository owner is required")
+	}
+
+	targetName := strings.TrimSpace(name)
+	if targetName == "" {
+		targetName = current.Name
+	}
+	if !validRepoName.MatchString(targetName) {
+		return nil, fmt.Errorf("invalid repository name: %q", targetName)
+	}
+
+	if nullableInt64Equal(current.OwnerUserID, ownerUserID) &&
+		nullableInt64Equal(current.OwnerOrgID, ownerOrgID) &&
+		current.OwnerName == targetOwnerName &&
+		current.Name == targetName {
+		return current, nil
+	}
+
+	if err := s.ensureRepositoryPathAvailable(ctx, targetOwnerName, targetName, current.ID); err != nil {
+		return nil, err
+	}
+	if current.OwnerOrgID != nil && !nullableInt64Equal(current.OwnerOrgID, ownerOrgID) {
+		if err := s.db.ClearRepoTeamAccess(ctx, current.ID); err != nil {
+			return nil, fmt.Errorf("clear repo team access: %w", err)
+		}
+	}
+	if err := s.createRepoPathRedirect(ctx, current.ID, current.OwnerName, current.Name); err != nil {
+		return nil, err
+	}
+	if err := s.db.TransferRepository(ctx, current.ID, ownerUserID, ownerOrgID, targetName); err != nil {
+		return nil, fmt.Errorf("transfer repository: %w", err)
+	}
+	return s.db.GetRepositoryByID(ctx, current.ID)
 }
 
 // OpenStore opens the object store for a repository.
 func (s *RepoService) OpenStore(ctx context.Context, owner, name string) (*gotstore.RepoStore, error) {
-	repo, err := s.db.GetRepository(ctx, owner, name)
+	repo, err := s.Get(ctx, owner, name)
 	if err != nil {
 		return nil, fmt.Errorf("repo %s/%s: %w", owner, name, err)
 	}
@@ -318,14 +450,7 @@ func (s *RepoService) resolveStoragePath(ctx context.Context, repo *models.Repos
 
 func (s *RepoService) pickAvailableForkName(ctx context.Context, ownerName, desired string) (string, error) {
 	exists := func(name string) (bool, error) {
-		_, err := s.db.GetRepository(ctx, ownerName, name)
-		if err == nil {
-			return true, nil
-		}
-		if err == sql.ErrNoRows {
-			return false, nil
-		}
-		return false, err
+		return s.repositoryPathExists(ctx, ownerName, name, 0)
 	}
 
 	ok, err := exists(desired)
@@ -347,6 +472,62 @@ func (s *RepoService) pickAvailableForkName(ctx context.Context, ownerName, desi
 		}
 	}
 	return "", fmt.Errorf("no available fork name for base %q", desired)
+}
+
+func (s *RepoService) repositoryPathExists(ctx context.Context, ownerName, repoName string, repoID int64) (bool, error) {
+	repo, err := s.db.GetRepository(ctx, ownerName, repoName)
+	switch {
+	case err == nil && repo != nil:
+		return repo.ID != repoID, nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return false, err
+	}
+
+	repo, err = s.db.GetRepositoryByRedirect(ctx, ownerName, repoName)
+	switch {
+	case err == nil && repo != nil:
+		return repo.ID != repoID, nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return false, err
+	default:
+		return false, nil
+	}
+}
+
+func (s *RepoService) ensureRepositoryPathAvailable(ctx context.Context, ownerName, repoName string, repoID int64) error {
+	taken, err := s.repositoryPathExists(ctx, ownerName, repoName, repoID)
+	if err != nil {
+		return fmt.Errorf("check repo name availability: %w", err)
+	}
+	if taken {
+		return fmt.Errorf("%w: %s/%s", ErrRepositoryNameConflict, ownerName, repoName)
+	}
+	return nil
+}
+
+func (s *RepoService) createRepoPathRedirect(ctx context.Context, repoID int64, ownerName, repoName string) error {
+	if strings.TrimSpace(ownerName) == "" || strings.TrimSpace(repoName) == "" {
+		return nil
+	}
+	if err := s.db.CreateRepoPathRedirect(ctx, &models.RepoPathRedirect{
+		RepoID:    repoID,
+		OwnerName: ownerName,
+		RepoName:  repoName,
+	}); err != nil {
+		return fmt.Errorf("create repo path redirect: %w", err)
+	}
+	return nil
+}
+
+func nullableInt64Equal(left, right *int64) bool {
+	switch {
+	case left == nil && right == nil:
+		return true
+	case left == nil || right == nil:
+		return false
+	default:
+		return *left == *right
+	}
 }
 
 func (s *RepoService) rollbackForkCreate(repoID int64, storagePath string) error {

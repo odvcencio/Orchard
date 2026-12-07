@@ -6,12 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/odvcencio/orchard/internal/auth"
 	"github.com/odvcencio/orchard/internal/models"
+	"github.com/odvcencio/orchard/internal/service"
 )
 
 type createRepoRequest struct {
@@ -24,6 +25,21 @@ type createRepoRequest struct {
 
 type forkRepoRequest struct {
 	Name string `json:"name"`
+}
+
+type transferRepoRequest struct {
+	Owner string  `json:"owner"`
+	Name  *string `json:"name,omitempty"`
+}
+
+type updateRepoRequest struct {
+	Name                            *string  `json:"name"`
+	Description                     *string  `json:"description"`
+	DefaultBranch                   *string  `json:"default_branch"`
+	Private                         *bool    `json:"private"`
+	AllowedMergeMethods             []string `json:"allowed_merge_methods"`
+	DefaultDeleteSourceBranch       *bool    `json:"default_delete_source_branch"`
+	DeleteSourceBranchOnMergeLegacy *bool    `json:"delete_source_branch_on_merge"`
 }
 
 type repoCreationPolicyResponse struct {
@@ -55,6 +71,18 @@ type repoCreationPolicy struct {
 	PrivateReason       string
 }
 
+type repoTransferTarget struct {
+	OwnerName       string
+	OwnerUserID     *int64
+	OwnerOrgID      *int64
+	TargetExists    bool
+	TargetIsUser    bool
+	TargetIsOrg     bool
+	ActorIsOrgOwner bool
+}
+
+var errRepoTransferTargetNotFound = errors.New("repo transfer target not found")
+
 func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 	claims := auth.GetClaims(r.Context())
 	if !s.ensureAccountOnboarding(w, r, claims.UserID) {
@@ -77,7 +105,8 @@ func (s *Server) handleCreateRepo(w http.ResponseWriter, r *http.Request) {
 	initializeReadme := req.InitializeWithReadme || req.InitReadme
 	repo, err := s.repoSvc.Create(r.Context(), claims.UserID, req.Name, req.Description, req.Private, initializeReadme)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusBadRequest)
+		slog.Error("create repository", "error", err, "user_id", claims.UserID)
+		jsonError(w, "failed to create repository", http.StatusBadRequest)
 		return
 	}
 	repo.OwnerName = claims.Username
@@ -113,15 +142,8 @@ func (s *Server) handleListUserRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteRepo(w http.ResponseWriter, r *http.Request) {
-	claims := auth.GetClaims(r.Context())
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoOwnershipControlRequest(w, r)
 	if !ok {
-		return
-	}
-
-	// Only owner can delete
-	if repo.OwnerUserID == nil || claims.UserID != *repo.OwnerUserID {
-		jsonError(w, "forbidden", http.StatusForbidden)
 		return
 	}
 
@@ -130,6 +152,237 @@ func (s *Server) handleDeleteRepo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleUpdateRepo(w http.ResponseWriter, r *http.Request) {
+	claims := auth.GetClaims(r.Context())
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
+	if !ok {
+		return
+	}
+
+	var req updateRepoRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonError(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			jsonError(w, "name cannot be empty", http.StatusBadRequest)
+			return
+		}
+		repo.Name = trimmed
+	}
+	if req.Description != nil {
+		repo.Description = strings.TrimSpace(*req.Description)
+	}
+	if req.DefaultBranch != nil {
+		trimmed := strings.TrimSpace(*req.DefaultBranch)
+		if trimmed == "" {
+			jsonError(w, "default_branch cannot be empty", http.StatusBadRequest)
+			return
+		}
+		repo.DefaultBranch = trimmed
+	}
+	if req.Private != nil {
+		if *req.Private != repo.IsPrivate {
+			allowed, err := s.userHasRepoOwnershipControl(r.Context(), repo, claims.UserID)
+			if err != nil {
+				jsonError(w, "internal error", http.StatusInternalServerError)
+				return
+			}
+			if !allowed {
+				jsonError(w, "only repository owners can change visibility", http.StatusForbidden)
+				return
+			}
+			if *req.Private && !repo.IsPrivate {
+				if status, message := s.validateRepoVisibilityPolicy(r.Context(), claims.UserID, true); status != 0 {
+					jsonError(w, message, status)
+					return
+				}
+			}
+		}
+		repo.IsPrivate = *req.Private
+	}
+	if req.AllowedMergeMethods != nil {
+		repo.AllowedMergeMethods = req.AllowedMergeMethods
+	}
+	if req.DefaultDeleteSourceBranch != nil && req.DeleteSourceBranchOnMergeLegacy != nil && *req.DefaultDeleteSourceBranch != *req.DeleteSourceBranchOnMergeLegacy {
+		jsonError(w, "default_delete_source_branch conflicts with delete_source_branch_on_merge", http.StatusBadRequest)
+		return
+	}
+	deleteSourceBranch := req.DefaultDeleteSourceBranch
+	if deleteSourceBranch == nil {
+		deleteSourceBranch = req.DeleteSourceBranchOnMergeLegacy
+	}
+	if deleteSourceBranch != nil {
+		repo.DeleteSourceBranchOnMerge = deleteSourceBranch
+	}
+
+	if err := s.repoSvc.Update(r.Context(), repo); err != nil {
+		if errors.Is(err, service.ErrRepositoryNameConflict) {
+			jsonError(w, err.Error(), http.StatusConflict)
+			return
+		}
+		if strings.Contains(err.Error(), "repository name is required") || strings.Contains(err.Error(), "invalid repository name") || strings.Contains(err.Error(), "allowed_merge_methods must include at least one method") || strings.Contains(err.Error(), "unsupported merge method") || strings.Contains(err.Error(), "delete_source_branch_on_merge is required") {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	jsonResponse(w, http.StatusOK, repo)
+}
+
+func (s *Server) handleTransferRepo(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.authorizeRepoOwnershipControlRequest(w, r)
+	if !ok {
+		return
+	}
+
+	var req transferRepoRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonError(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	req.Owner = strings.TrimSpace(req.Owner)
+	if req.Owner == "" {
+		jsonError(w, "owner is required", http.StatusBadRequest)
+		return
+	}
+
+	transferName := ""
+	if req.Name != nil {
+		trimmed := strings.TrimSpace(*req.Name)
+		if trimmed == "" {
+			jsonError(w, "name cannot be empty", http.StatusBadRequest)
+			return
+		}
+		req.Name = &trimmed
+		transferName = trimmed
+	}
+
+	claims := auth.GetClaims(r.Context())
+	actor, err := s.db.GetUserByID(r.Context(), claims.UserID)
+	if err != nil {
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	target, err := s.resolveRepoTransferTarget(r.Context(), claims.UserID, req.Owner)
+	if err != nil {
+		if errors.Is(err, errRepoTransferTargetNotFound) {
+			jsonError(w, "transfer target not found", http.StatusNotFound)
+			return
+		}
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+
+	allowed, err := s.repoTransferAllowed(repoTransferPolicyFacts{
+		HasSourceOwnershipControl: true,
+		IsInstanceAdmin:           actor.IsAdmin,
+		TargetExists:              target.TargetExists,
+		TargetIsUser:              target.TargetIsUser,
+		TargetIsOrg:               target.TargetIsOrg,
+		TargetActorIsOrgOwner:     target.ActorIsOrgOwner,
+	})
+	if err != nil {
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	if !allowed {
+		jsonError(w, "transfer target is not allowed", http.StatusForbidden)
+		return
+	}
+
+	updated, err := s.repoSvc.Transfer(r.Context(), repo.ID, target.OwnerName, target.OwnerUserID, target.OwnerOrgID, transferName)
+	if err != nil {
+		switch {
+		case errors.Is(err, service.ErrRepositoryNameConflict):
+			jsonError(w, err.Error(), http.StatusConflict)
+		case strings.Contains(err.Error(), "repository owner is required") || strings.Contains(err.Error(), "invalid repository name"):
+			jsonError(w, err.Error(), http.StatusBadRequest)
+		default:
+			jsonError(w, "internal error", http.StatusInternalServerError)
+		}
+		return
+	}
+
+	jsonResponse(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleArchiveRepo(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.authorizeRepoOwnershipControlRequest(w, r)
+	if !ok {
+		return
+	}
+	if repo.IsArchived {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	repo.IsArchived = true
+	if err := s.repoSvc.Update(r.Context(), repo); err != nil {
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleUnarchiveRepo(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.authorizeRepoOwnershipControlRequest(w, r)
+	if !ok {
+		return
+	}
+	if !repo.IsArchived {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
+	repo.IsArchived = false
+	if err := s.repoSvc.Update(r.Context(), repo); err != nil {
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) resolveRepoTransferTarget(ctx context.Context, actorUserID int64, ownerName string) (repoTransferTarget, error) {
+	target := repoTransferTarget{}
+	user, err := s.db.GetUserByUsername(ctx, ownerName)
+	switch {
+	case err == nil:
+		target.OwnerName = user.Username
+		target.OwnerUserID = &user.ID
+		target.TargetExists = true
+		target.TargetIsUser = true
+		return target, nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return repoTransferTarget{}, err
+	}
+
+	org, err := s.db.GetOrg(ctx, ownerName)
+	switch {
+	case err == nil:
+		target.OwnerName = org.Name
+		target.OwnerOrgID = &org.ID
+		target.TargetExists = true
+		target.TargetIsOrg = true
+		member, memberErr := s.db.GetOrgMember(ctx, org.ID, actorUserID)
+		if memberErr == nil {
+			target.ActorIsOrgOwner = strings.EqualFold(strings.TrimSpace(member.Role), "owner")
+		} else if !errors.Is(memberErr, sql.ErrNoRows) {
+			return repoTransferTarget{}, memberErr
+		}
+		return target, nil
+	case err != nil && !errors.Is(err, sql.ErrNoRows):
+		return repoTransferTarget{}, err
+	default:
+		return repoTransferTarget{}, errRepoTransferTargetNotFound
+	}
 }
 
 func (s *Server) handleForkRepo(w http.ResponseWriter, r *http.Request) {
@@ -156,7 +409,8 @@ func (s *Server) handleForkRepo(w http.ResponseWriter, r *http.Request) {
 
 	fork, err := s.repoSvc.Fork(r.Context(), sourceRepo.ID, claims.UserID, req.Name)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusBadRequest)
+		slog.Error("fork repository", "error", err, "repo_id", sourceRepo.ID, "user_id", claims.UserID)
+		jsonError(w, "failed to fork repository", http.StatusBadRequest)
 		return
 	}
 	fork.OwnerName = claims.Username
@@ -209,120 +463,4 @@ func (s *Server) handleGetRepoCreationPolicy(w http.ResponseWriter, r *http.Requ
 		resp.Reasons = append(resp.Reasons, policy.PublicReason)
 	}
 	jsonResponse(w, http.StatusOK, resp)
-}
-
-func (s *Server) validateRepoVisibilityPolicy(ctx context.Context, userID int64, isPrivate bool) (int, string) {
-	policy, err := s.evaluateRepoCreationPolicy(ctx, userID, "")
-	if err != nil {
-		return http.StatusInternalServerError, "internal error"
-	}
-	if isPrivate {
-		if policy.CanCreatePrivate {
-			return 0, ""
-		}
-		if policy.PrivateReason != "" {
-			return http.StatusForbidden, policy.PrivateReason
-		}
-		return http.StatusForbidden, "private repositories are not available for this account"
-	}
-	if policy.CanCreatePublic {
-		return 0, ""
-	}
-	if policy.PublicReason != "" {
-		return http.StatusForbidden, policy.PublicReason
-	}
-	return http.StatusForbidden, "public repositories are not available for this account"
-}
-
-func (s *Server) evaluateRepoCreationPolicy(ctx context.Context, userID int64, username string) (repoCreationPolicy, error) {
-	policy := repoCreationPolicy{
-		CanCreatePublic:     true,
-		CanCreatePrivate:    true,
-		MaxPublicRepos:      s.maxPublicRepos,
-		MaxPrivateRepos:     s.maxPrivateRepos,
-		RestrictToPublic:    s.restrictPublicOnly,
-		RequirePrivatePlan:  s.requirePrivatePlan,
-		PrivatePlanEligible: !s.requirePrivatePlan,
-	}
-
-	publicCount, err := s.countUserOwnedRepositoriesByVisibility(ctx, userID, false)
-	if err != nil {
-		return repoCreationPolicy{}, err
-	}
-	privateCount, err := s.countUserOwnedRepositoriesByVisibility(ctx, userID, true)
-	if err != nil {
-		return repoCreationPolicy{}, err
-	}
-	policy.PublicRepoCount = publicCount
-	policy.PrivateRepoCount = privateCount
-
-	if policy.MaxPublicRepos > 0 && publicCount >= policy.MaxPublicRepos {
-		policy.CanCreatePublic = false
-		policy.PublicReason = "public repository limit reached for this account"
-	}
-
-	if policy.RestrictToPublic {
-		policy.CanCreatePrivate = false
-		policy.PrivateReason = "private repositories are disabled on this instance"
-		return policy, nil
-	}
-
-	if policy.RequirePrivatePlan {
-		eligible, err := s.privateRepoPlanEligible(ctx, userID, username)
-		if err != nil {
-			return repoCreationPolicy{}, err
-		}
-		policy.PrivatePlanEligible = eligible
-		if !eligible {
-			policy.CanCreatePrivate = false
-			policy.PrivateReason = "private repositories require an eligible plan for this account"
-			return policy, nil
-		}
-	}
-
-	if policy.MaxPrivateRepos > 0 && privateCount >= policy.MaxPrivateRepos {
-		policy.CanCreatePrivate = false
-		policy.PrivateReason = "private repository limit reached for this account"
-	}
-	return policy, nil
-}
-
-func (s *Server) countUserOwnedRepositoriesByVisibility(ctx context.Context, userID int64, isPrivate bool) (int, error) {
-	count, err := s.db.CountUserOwnedRepositoriesByVisibility(ctx, userID, isPrivate)
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return 0, nil
-		}
-		return 0, err
-	}
-	return count, nil
-}
-
-func (s *Server) privateRepoPlanEligible(ctx context.Context, userID int64, username string) (bool, error) {
-	if !s.requirePrivatePlan {
-		return true, nil
-	}
-	hasEntitlement, err := s.db.HasUserEntitlement(ctx, userID, models.EntitlementFeaturePrivateRepos, time.Now().UTC())
-	if err != nil {
-		return false, err
-	}
-	if hasEntitlement {
-		return true, nil
-	}
-	candidate := strings.TrimSpace(username)
-	if candidate == "" {
-		user, err := s.db.GetUserByID(ctx, userID)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				return false, nil
-			}
-			return false, err
-		}
-		if user == nil {
-			return false, nil
-		}
-		candidate = strings.TrimSpace(user.Username)
-	}
-	_, ok := s.privateRepoAllowed[candidate]
-	return ok, nil
 }

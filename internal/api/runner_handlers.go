@@ -8,6 +8,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -17,8 +19,9 @@ import (
 )
 
 const (
-	runnerTokenAuthScheme  = "runner "
-	maxRunnerTokenLifetime = 24 * 365 // hours
+	runnerTokenAuthScheme       = "runner "
+	maxRunnerTokenLifetime      = 24 * 365 // hours
+	maxWorkflowRunLogUploadSize = 64 << 20
 )
 
 type createRunnerTokenRequest struct {
@@ -37,7 +40,7 @@ type createRunnerTokenResponse struct {
 
 func (s *Server) handleCreateRepoRunnerToken(w http.ResponseWriter, r *http.Request) {
 	claims := auth.GetClaims(r.Context())
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -92,7 +95,7 @@ func (s *Server) handleCreateRepoRunnerToken(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleListRepoRunnerTokens(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -105,7 +108,7 @@ func (s *Server) handleListRepoRunnerTokens(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleDeleteRepoRunnerToken(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -120,42 +123,106 @@ func (s *Server) handleDeleteRepoRunnerToken(w http.ResponseWriter, r *http.Requ
 	w.WriteHeader(http.StatusNoContent)
 }
 
-func (s *Server) handleUpsertPRCheckRunByRunnerToken(w http.ResponseWriter, r *http.Request) {
-	owner := strings.TrimSpace(r.PathValue("owner"))
-	repoName := strings.TrimSpace(r.PathValue("repo"))
-	if owner == "" || repoName == "" {
-		jsonError(w, "repository is required", http.StatusBadRequest)
+func (s *Server) handleUpdateWorkflowRunLogByRunnerToken(w http.ResponseWriter, r *http.Request) {
+	repo, _, ok := s.authorizeRunnerTokenRepoRequest(w, r)
+	if !ok {
 		return
 	}
-	repo, err := s.repoSvc.Get(r.Context(), owner, repoName)
+
+	runID, ok := parsePathPositiveInt64(w, r, "run_id", "workflow run id")
+	if !ok {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxWorkflowRunLogUploadSize)
+	logBytes, err := io.ReadAll(r.Body)
 	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			jsonError(w, "repository not found", http.StatusNotFound)
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			jsonError(w, "workflow run log exceeds upload limit", http.StatusRequestEntityTooLarge)
 			return
 		}
+		jsonError(w, "invalid workflow run log", http.StatusBadRequest)
+		return
+	}
+
+	if err := s.prSvc.UpdateWorkflowRunLog(r.Context(), repo.ID, runID, string(logBytes)); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "workflow run not found", http.StatusNotFound)
+			return
+		}
+		slog.Error("update workflow run log", "repo_id", repo.ID, "run_id", runID, "error", err)
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 
-	tokenValue := extractRunnerTokenValue(r)
-	if tokenValue == "" {
-		jsonError(w, "runner token required", http.StatusUnauthorized)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleUploadWorkflowRunArtifactByRunnerToken(w http.ResponseWriter, r *http.Request) {
+	repo, token, ok := s.authorizeRunnerTokenRepoRequest(w, r)
+	if !ok {
 		return
 	}
-	token, err := s.db.GetRepoRunnerTokenByHash(r.Context(), hashRunnerToken(tokenValue))
-	if err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			jsonError(w, "invalid runner token", http.StatusUnauthorized)
+
+	runID, ok := parsePathPositiveInt64(w, r, "run_id", "workflow run id")
+	if !ok {
+		return
+	}
+
+	r.Body = http.MaxBytesReader(w, r.Body, maxReleaseAssetUploadSize)
+	if err := r.ParseMultipartForm(maxReleaseAssetFormMemory); err != nil {
+		var maxBytesErr *http.MaxBytesError
+		if errors.As(err, &maxBytesErr) {
+			jsonError(w, "workflow artifact exceeds upload limit", http.StatusRequestEntityTooLarge)
 			return
 		}
+		jsonError(w, "invalid multipart form", http.StatusBadRequest)
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		jsonError(w, "file is required", http.StatusBadRequest)
+		return
+	}
+	defer file.Close()
+
+	name := strings.TrimSpace(r.FormValue("name"))
+	if name == "" {
+		name = header.Filename
+	}
+
+	artifact, err := s.prSvc.UploadWorkflowRunArtifact(
+		r.Context(),
+		repo,
+		runID,
+		name,
+		header.Header.Get("Content-Type"),
+		file,
+		token.CreatedByUserID,
+	)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "workflow run not found", http.StatusNotFound)
+			return
+		}
+		slog.Error("upload workflow run artifact", "repo_id", repo.ID, "run_id", runID, "error", err)
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
-	if token.RepoID != repo.ID || token.RevokedAt != nil || (token.ExpiresAt != nil && time.Now().UTC().After(*token.ExpiresAt)) {
-		jsonError(w, "invalid runner token", http.StatusUnauthorized)
+
+	jsonResponse(w, http.StatusCreated, artifact)
+}
+
+func (s *Server) handleUpsertPRCheckRunByRunnerToken(w http.ResponseWriter, r *http.Request) {
+	repo, _, ok := s.authorizeRunnerTokenRepoRequest(w, r)
+	if !ok {
 		return
 	}
-	_ = s.db.TouchRepoRunnerTokenUsed(r.Context(), token.ID, time.Now().UTC())
 
 	number, ok := parsePathPositiveInt(w, r, "number", "pull request number")
 	if !ok {
@@ -183,6 +250,51 @@ func (s *Server) handleUpsertPRCheckRunByRunnerToken(w http.ResponseWriter, r *h
 	jsonResponse(w, http.StatusOK, run)
 }
 
+func (s *Server) authorizeRunnerTokenRepoRequest(w http.ResponseWriter, r *http.Request) (*models.Repository, *models.RepoRunnerToken, bool) {
+	owner := strings.TrimSpace(r.PathValue("owner"))
+	repoName := strings.TrimSpace(r.PathValue("repo"))
+	if owner == "" || repoName == "" {
+		jsonError(w, "repository is required", http.StatusBadRequest)
+		return nil, nil, false
+	}
+	repo, err := s.repoSvc.Get(r.Context(), owner, repoName)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "repository not found", http.StatusNotFound)
+			return nil, nil, false
+		}
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return nil, nil, false
+	}
+	if repo.IsArchived {
+		jsonError(w, "repository is archived", http.StatusConflict)
+		return nil, nil, false
+	}
+
+	tokenValue := extractRunnerTokenValue(r)
+	if tokenValue == "" {
+		jsonError(w, "runner token required", http.StatusUnauthorized)
+		return nil, nil, false
+	}
+	token, err := s.db.GetRepoRunnerTokenByHash(r.Context(), hashRunnerToken(tokenValue))
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "invalid runner token", http.StatusUnauthorized)
+			return nil, nil, false
+		}
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return nil, nil, false
+	}
+	if token.RepoID != repo.ID || token.RevokedAt != nil || (token.ExpiresAt != nil && time.Now().UTC().After(*token.ExpiresAt)) {
+		jsonError(w, "invalid runner token", http.StatusUnauthorized)
+		return nil, nil, false
+	}
+	if err := s.db.TouchRepoRunnerTokenUsed(r.Context(), token.ID, time.Now().UTC()); err != nil {
+		slog.Warn("runner: failed to touch token last-used timestamp", "error", err, "token_id", token.ID)
+	}
+	return repo, token, true
+}
+
 func decodePRCheckRunUpsertRequest(r *http.Request, prID int64) (*models.PRCheckRun, int, string) {
 	var req upsertPRCheckRunRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -206,11 +318,20 @@ func decodePRCheckRunUpsertRequest(r *http.Request, prID int64) (*models.PRCheck
 		return nil, http.StatusBadRequest, "status must be one of queued, in_progress, completed"
 	}
 
+	conclusion := strings.TrimSpace(strings.ToLower(req.Conclusion))
+	if conclusion != "" {
+		switch conclusion {
+		case "success", "failure", "neutral", "cancelled", "skipped", "timed_out", "action_required":
+		default:
+			return nil, http.StatusBadRequest, "conclusion must be one of success, failure, neutral, cancelled, skipped, timed_out, action_required"
+		}
+	}
+
 	run := &models.PRCheckRun{
 		PRID:       prID,
 		Name:       req.Name,
 		Status:     status,
-		Conclusion: req.Conclusion,
+		Conclusion: conclusion,
 		DetailsURL: req.DetailsURL,
 		ExternalID: req.ExternalID,
 		HeadCommit: req.HeadCommit,

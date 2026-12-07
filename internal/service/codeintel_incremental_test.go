@@ -8,7 +8,7 @@ import (
 	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/internal/models"
-	"github.com/odvcencio/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 func TestEnsureCommitIndexedIncrementalParsesChangedFilesOnly(t *testing.T) {

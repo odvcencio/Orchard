@@ -1,15 +1,18 @@
 package service
 
 import (
+	"container/heap"
 	"context"
 	"fmt"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 
 	"github.com/odvcencio/graft/pkg/object"
-	"github.com/odvcencio/orchard/internal/graftstore"
+	"github.com/odvcencio/orchard/internal/apperr"
+	gotstore "github.com/odvcencio/orchard/internal/graftstore"
 )
 
 // TreeEntry represents a file or directory in a tree listing.
@@ -30,31 +33,74 @@ type FileEntry struct {
 
 // CommitInfo is a summary of a commit for API responses.
 type CommitInfo struct {
-	Hash      string   `json:"hash"`
-	TreeHash  string   `json:"tree_hash"`
-	Parents   []string `json:"parents"`
-	Author    string   `json:"author"`
-	Timestamp int64    `json:"timestamp"`
-	Message   string   `json:"message"`
-	Signature string   `json:"signature,omitempty"`
-	Verified  bool     `json:"verified"`
-	Signer    string   `json:"signer,omitempty"`
+	Hash               string   `json:"hash"`
+	TreeHash           string   `json:"tree_hash"`
+	Parents            []string `json:"parents"`
+	Author             string   `json:"author"`
+	Timestamp          int64    `json:"timestamp"`
+	Message            string   `json:"message"`
+	Signature          string   `json:"signature,omitempty"`
+	Verified           bool     `json:"verified"`
+	Signer             string   `json:"signer,omitempty"`
+	SignatureAlgorithm string   `json:"signature_algorithm,omitempty"`
+	QuantumResistant   bool     `json:"quantum_resistant,omitempty"`
+}
+
+type commitQueueItem struct {
+	hash   object.Hash
+	commit *object.CommitObj
+}
+
+type commitPriorityQueue []commitQueueItem
+
+func (pq commitPriorityQueue) Len() int { return len(pq) }
+
+func (pq commitPriorityQueue) Less(i, j int) bool {
+	if pq[i].commit.Timestamp == pq[j].commit.Timestamp {
+		return string(pq[i].hash) < string(pq[j].hash)
+	}
+	return pq[i].commit.Timestamp > pq[j].commit.Timestamp
+}
+
+func (pq commitPriorityQueue) Swap(i, j int) {
+	pq[i], pq[j] = pq[j], pq[i]
+}
+
+func (pq *commitPriorityQueue) Push(x any) {
+	*pq = append(*pq, x.(commitQueueItem))
+}
+
+func (pq *commitPriorityQueue) Pop() any {
+	old := *pq
+	n := len(old)
+	item := old[n-1]
+	*pq = old[:n-1]
+	return item
+}
+
+// CodeBlockHighlight holds pre-computed highlights for a code block inside a markdown file.
+type CodeBlockHighlight struct {
+	Language   string           `json:"language"`
+	Code       string           `json:"code"`
+	Highlights []HighlightRange `json:"highlights,omitempty"`
 }
 
 // BlobContent holds file content for API responses.
 type BlobContent struct {
-	Hash       string           `json:"hash"`
-	Data       []byte           `json:"data"`
-	Size       int              `json:"size"`
-	Language   string           `json:"language,omitempty"`
-	Highlights []HighlightRange `json:"highlights,omitempty"`
-	Entities   []EntityInfo     `json:"entities,omitempty"`
+	Hash                string               `json:"hash"`
+	Data                []byte               `json:"data"`
+	Size                int                  `json:"size"`
+	Language            string               `json:"language,omitempty"`
+	Highlights          []HighlightRange     `json:"highlights,omitempty"`
+	Entities            []EntityInfo         `json:"entities,omitempty"`
+	CodeBlockHighlights []CodeBlockHighlight `json:"code_block_highlights,omitempty"`
 }
 
 type BrowseService struct {
-	repoSvc      *RepoService
-	highlightSvc *HighlightService
-	hlCache      *HighlightCache
+	repoSvc          *RepoService
+	highlightSvc     *HighlightService
+	hlCache          *HighlightCache
+	mdCodeBlockCache sync.Map // map[string][]CodeBlockHighlight — keyed by "cb:{blobHash}"
 }
 
 func NewBrowseService(repoSvc *RepoService) *BrowseService {
@@ -87,13 +133,129 @@ func (s *BrowseService) ResolveRef(ctx context.Context, owner, repo, ref string)
 		return h, nil
 	}
 	if h, err := store.Refs.Get("tags/" + ref); err == nil {
-		return h, nil
+		// Dereference annotated tags to their target commit
+		return dereferenceToCommit(store, h)
 	}
 	// Assume it's a raw commit hash
 	if store.Objects.Has(object.Hash(ref)) {
 		return object.Hash(ref), nil
 	}
-	return "", fmt.Errorf("ref not found: %s", ref)
+	return "", apperr.Newf(apperr.NotFound, nil, "ref not found: %s", ref)
+}
+
+// dereferenceToCommit follows tag objects until it reaches a commit.
+func dereferenceToCommit(store *gotstore.RepoStore, h object.Hash) (object.Hash, error) {
+	for i := 0; i < 10; i++ { // limit depth to prevent cycles
+		objType, _, err := store.Objects.Read(h)
+		if err != nil {
+			return h, nil // can't read, return as-is
+		}
+		if objType == object.TypeCommit {
+			return h, nil
+		}
+		if objType == object.TypeTag {
+			tag, err := store.Objects.ReadTag(h)
+			if err != nil {
+				return h, nil
+			}
+			h = tag.TargetHash
+			continue
+		}
+		return h, nil // not a tag or commit, return as-is
+	}
+	return h, nil
+}
+
+// TagInfo is a summary of a tag for API responses.
+type TagInfo struct {
+	Name    string `json:"name"`
+	Hash    string `json:"hash"`
+	Tagger  string `json:"tagger,omitempty"`
+	Message string `json:"message,omitempty"`
+	Date    int64  `json:"date,omitempty"`
+}
+
+// ListTags returns all tag names with their target hashes and, for annotated
+// tags, tagger identity and message.
+func (s *BrowseService) ListTags(ctx context.Context, owner, repo string) ([]TagInfo, error) {
+	_, err := s.repoSvc.Get(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+
+	store, err := s.repoSvc.OpenStore(ctx, owner, repo)
+	if err != nil {
+		return nil, err
+	}
+	refs, err := store.Refs.ListAll()
+	if err != nil {
+		return nil, err
+	}
+
+	tags := make([]TagInfo, 0)
+	for refName, hash := range refs {
+		name, ok := strings.CutPrefix(refName, "tags/")
+		if !ok || name == "" {
+			continue
+		}
+		info := TagInfo{
+			Name: name,
+			Hash: string(hash),
+		}
+		// Try to read as annotated tag to extract tagger/message.
+		if tagObj, tagErr := store.Objects.ReadTag(hash); tagErr == nil {
+			info.Hash = string(tagObj.TargetHash)
+			tagger, message, date := parseTagData(tagObj.Data)
+			info.Tagger = tagger
+			info.Message = message
+			info.Date = date
+		}
+		tags = append(tags, info)
+	}
+	sort.Slice(tags, func(i, j int) bool { return tags[i].Name < tags[j].Name })
+	return tags, nil
+}
+
+// parseTagData extracts tagger identity, message, and timestamp from raw annotated
+// tag object bytes. Returns zero values on any parse failure.
+func parseTagData(data []byte) (tagger string, message string, date int64) {
+	text := string(data)
+	headerEnd := strings.Index(text, "\n\n")
+	var headerBlock, body string
+	if headerEnd >= 0 {
+		headerBlock = text[:headerEnd]
+		body = strings.TrimLeft(text[headerEnd+2:], "")
+	} else {
+		headerBlock = text
+	}
+	message = strings.TrimSpace(body)
+
+	for _, line := range strings.Split(headerBlock, "\n") {
+		if !strings.HasPrefix(line, "tagger ") {
+			continue
+		}
+		raw := strings.TrimPrefix(line, "tagger ")
+		// Format: "Name <email> unixtime tz"
+		// Strip trailing timezone
+		rest := strings.TrimSpace(raw)
+		if idx := strings.LastIndex(rest, " "); idx >= 0 {
+			tzCandidate := rest[idx+1:]
+			if len(tzCandidate) >= 4 && (tzCandidate[0] == '+' || tzCandidate[0] == '-') {
+				rest = strings.TrimSpace(rest[:idx])
+			}
+		}
+		// Strip trailing unix timestamp
+		if idx := strings.LastIndex(rest, " "); idx >= 0 {
+			tsCandidate := rest[idx+1:]
+			if ts, parseErr := strconv.ParseInt(tsCandidate, 10, 64); parseErr == nil {
+				date = ts
+				rest = strings.TrimSpace(rest[:idx])
+			}
+		}
+		tagger = rest
+		break
+	}
+	return tagger, message, date
 }
 
 // ListBranches returns all branch names (without the heads/ prefix).
@@ -215,22 +377,54 @@ func (s *BrowseService) GetBlob(ctx context.Context, owner, repo, ref, filePath 
 		return content, nil
 	}
 
-	cacheKey := string(blobHash)
-	detectedLanguage := detectHighlightLanguage(filePath)
-	if cached, ok := s.hlCache.Get(cacheKey); ok && cached.Language == detectedLanguage {
-		content.Language = cached.Language
-		content.Highlights = cached.Highlights
-		content.Entities = cached.Entities
-		return content, nil
+	// Skip expensive tree-sitter highlighting for markdown files —
+	// the frontend renders markdown with its own parser, and code blocks
+	// are handled separately via CodeBlockHighlights.
+	if isMarkdownFile(filePath) {
+		content.Language = "markdown"
+	} else {
+		cacheKey := string(blobHash)
+		expectedLang, expectedHash := s.highlightSvc.expectedHighlightCacheMatch(owner, repo, filePath)
+		if cached, ok := s.hlCache.Get(cacheKey); ok &&
+			cached.CacheVersion == currentHighlightCacheVersion &&
+			cached.Language == expectedLang &&
+			cached.GrammarHash == expectedHash {
+			content.Language = cached.Language
+			content.Highlights = cached.Highlights
+			content.Entities = cached.Entities
+		} else {
+			result := s.highlightSvc.HighlightInRepo(ctx, owner, repo, ref, filePath, blob.Data)
+			content.Language = result.Language
+			content.Highlights = result.Highlights
+			content.Entities = result.Entities
+			if result.Language != "" {
+				s.hlCache.Put(cacheKey, result)
+			}
+		}
 	}
 
-	result := s.highlightSvc.Highlight(filePath, blob.Data)
-	content.Language = result.Language
-	content.Highlights = result.Highlights
-	content.Entities = result.Entities
-	if result.Language != "" {
-		s.hlCache.Put(cacheKey, result)
+	// Pre-highlight code blocks inside markdown files.
+	// Use cached results if available; otherwise trigger background computation
+	// so the first request isn't blocked by expensive tree-sitter parsing.
+	if isMarkdownFile(filePath) {
+		// Include grammar registry version in the cache key so that
+		// cached results are invalidated when new grammars register.
+		grammarVer := uint64(0)
+		if s.highlightSvc != nil && s.highlightSvc.grammarRegistry != nil {
+			grammarVer = s.highlightSvc.grammarRegistry.Version()
+		}
+		cbKey := fmt.Sprintf("cb:%s:g%d", string(blobHash), grammarVer)
+		if cached, ok := s.mdCodeBlockCache.Load(cbKey); ok {
+			content.CodeBlockHighlights = cached.([]CodeBlockHighlight)
+		} else {
+			// Compute synchronously while the request is active so disconnected
+			// clients do not keep burning CPU on markdown highlighting.
+			highlights := s.highlightMarkdownCodeBlocks(ctx, owner, repo, ref, blob.Data)
+			content.CodeBlockHighlights = highlights
+			s.mdCodeBlockCache.Store(cbKey, highlights)
+		}
 	}
+
 	return content, nil
 }
 
@@ -245,9 +439,11 @@ func (s *BrowseService) GetCommit(ctx context.Context, owner, repo, hash string)
 		return nil, fmt.Errorf("read commit: %w", err)
 	}
 	info := commitToInfo(hash, commit)
-	verified, signer, _ := verifyCommitSignature(ctx, s.repoSvc.db, commit)
-	info.Verified = verified
-	info.Signer = signer
+	sigRes, _ := verifyCommitSignatureDetail(ctx, s.repoSvc.db, commit)
+	info.Verified = sigRes.Verified
+	info.Signer = sigRes.Signer
+	info.SignatureAlgorithm = sigRes.Algorithm
+	info.QuantumResistant = sigRes.QuantumResistant
 	return info, nil
 }
 
@@ -274,35 +470,40 @@ func (s *BrowseService) ListCommits(ctx context.Context, owner, repo, ref string
 	}
 
 	commits := make([]CommitInfo, 0, limit)
-	queue := []object.Hash{head}
-	seen := map[object.Hash]bool{}
+	enqueued := map[object.Hash]bool{}
 	skipped := 0
+	queue := commitPriorityQueue{}
+	heap.Init(&queue)
 
-	for len(queue) > 0 && len(commits) < limit {
-		h := queue[0]
-		queue = queue[1:]
-		if seen[h] {
-			continue
+	pushCommit := func(h object.Hash) {
+		if h == "" || enqueued[h] {
+			return
 		}
-		seen[h] = true
-
 		commit, err := store.Objects.ReadCommit(h)
 		if err != nil {
-			continue
+			return
 		}
+		enqueued[h] = true
+		heap.Push(&queue, commitQueueItem{hash: h, commit: commit})
+	}
+	pushCommit(head)
+
+	for queue.Len() > 0 && len(commits) < limit {
+		item := heap.Pop(&queue).(commitQueueItem)
+		commit := item.commit
 		if skipped < offset {
 			skipped++
 		} else {
-			info := commitToInfo(string(h), commit)
-			verified, signer, _ := verifyCommitSignature(ctx, s.repoSvc.db, commit)
-			info.Verified = verified
-			info.Signer = signer
+			info := commitToInfo(string(item.hash), commit)
+			sigRes, _ := verifyCommitSignatureDetail(ctx, s.repoSvc.db, commit)
+			info.Verified = sigRes.Verified
+			info.Signer = sigRes.Signer
+			info.SignatureAlgorithm = sigRes.Algorithm
+			info.QuantumResistant = sigRes.QuantumResistant
 			commits = append(commits, *info)
 		}
 		for _, p := range commit.Parents {
-			if !seen[p] {
-				queue = append(queue, p)
-			}
+			pushCommit(p)
 		}
 	}
 	return commits, nil
@@ -412,11 +613,29 @@ func commitToInfo(hash string, c *object.CommitObj) *CommitInfo {
 		Hash:      hash,
 		TreeHash:  string(c.TreeHash),
 		Parents:   parents,
-		Author:    c.Author,
+		Author:    maskAuthorEmail(c.Author),
 		Timestamp: c.Timestamp,
 		Message:   c.Message,
 		Signature: c.Signature,
 	}
+}
+
+// maskAuthorEmail replaces the email in a git-style author string
+// ("Name <email>") with a noreply address derived from the name.
+// This prevents real email addresses from leaking in API responses.
+func maskAuthorEmail(author string) string {
+	openBracket := strings.Index(author, "<")
+	closeBracket := strings.Index(author, ">")
+	if openBracket < 0 || closeBracket < 0 || closeBracket <= openBracket {
+		return author
+	}
+	name := strings.TrimSpace(author[:openBracket])
+	// Use a sanitized version of the name as the noreply local part.
+	local := strings.ToLower(strings.ReplaceAll(strings.TrimSpace(name), " ", "-"))
+	if local == "" {
+		local = "user"
+	}
+	return name + " <" + local + "@noreply.orchard.m31labs.dev>"
 }
 
 func isRefNotFoundError(err error) bool {
@@ -766,8 +985,9 @@ func (s *mergeBaseSearchState) findBestCommon(start object.Hash, ancestors map[o
 }
 
 var (
-	mergeBaseCacheMu sync.RWMutex
-	mergeBaseCache   = make(map[string]object.Hash)
+	mergeBaseCacheMu    sync.RWMutex
+	mergeBaseCache      = make(map[string]object.Hash)
+	mergeBaseCacheOrder []string
 )
 
 func mergeBaseCacheKey(a, b object.Hash) string {
@@ -788,11 +1008,182 @@ func getCachedMergeBase(a, b object.Hash) (object.Hash, bool) {
 func setCachedMergeBase(a, b, base object.Hash) {
 	key := mergeBaseCacheKey(a, b)
 	mergeBaseCacheMu.Lock()
+	if _, exists := mergeBaseCache[key]; exists {
+		mergeBaseCache[key] = base
+		mergeBaseCacheMu.Unlock()
+		return
+	}
+	for len(mergeBaseCache) >= mergeBaseCacheMaxEntries && len(mergeBaseCacheOrder) > 0 {
+		evictKey := mergeBaseCacheOrder[0]
+		mergeBaseCacheOrder = mergeBaseCacheOrder[1:]
+		delete(mergeBaseCache, evictKey)
+	}
 	if len(mergeBaseCache) >= mergeBaseCacheMaxEntries {
-		mergeBaseCache = make(map[string]object.Hash, mergeBaseCacheMaxEntries/2)
+		for evictKey := range mergeBaseCache {
+			delete(mergeBaseCache, evictKey)
+			break
+		}
 	}
 	mergeBaseCache[key] = base
+	mergeBaseCacheOrder = append(mergeBaseCacheOrder, key)
 	mergeBaseCacheMu.Unlock()
+}
+
+// isMarkdownFile returns true if the file path has a markdown extension.
+func isMarkdownFile(filePath string) bool {
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".md", ".markdown", ".mdown", ".mkd":
+		return true
+	}
+	return false
+}
+
+// highlightMarkdownCodeBlocks parses fenced code blocks from markdown content
+// and pre-highlights each one, eliminating per-block API round-trips on the frontend.
+func (s *BrowseService) highlightMarkdownCodeBlocks(ctx context.Context, owner, repo, ref string, data []byte) []CodeBlockHighlight {
+	if s.highlightSvc == nil {
+		return nil
+	}
+	lines := strings.Split(string(data), "\n")
+	var results []CodeBlockHighlight
+
+	for i := 0; i < len(lines); i++ {
+		if err := ctx.Err(); err != nil {
+			return results
+		}
+		line := lines[i]
+		// Detect fenced code block opening: ```lang or ~~~lang
+		trimmed := strings.TrimLeft(line, " ")
+		var marker byte
+		var markerLen int
+		if strings.HasPrefix(trimmed, "```") {
+			marker = '`'
+			markerLen = 3
+			for markerLen < len(trimmed) && trimmed[markerLen] == '`' {
+				markerLen++
+			}
+		} else if strings.HasPrefix(trimmed, "~~~") {
+			marker = '~'
+			markerLen = 3
+			for markerLen < len(trimmed) && trimmed[markerLen] == '~' {
+				markerLen++
+			}
+		} else {
+			continue
+		}
+
+		lang := strings.TrimSpace(trimmed[markerLen:])
+		// Ignore info strings with backticks (per CommonMark)
+		if marker == '`' && strings.ContainsRune(lang, '`') {
+			continue
+		}
+		// Take only the first word as language
+		if idx := strings.IndexAny(lang, " \t"); idx >= 0 {
+			lang = lang[:idx]
+		}
+
+		// Collect code lines until closing fence
+		i++
+		var codeLines []string
+		closed := false
+		for i < len(lines) {
+			if err := ctx.Err(); err != nil {
+				return results
+			}
+			closeTrimmed := strings.TrimLeft(lines[i], " ")
+			if len(closeTrimmed) >= markerLen {
+				allMarker := true
+				for j := 0; j < len(closeTrimmed); j++ {
+					if closeTrimmed[j] != marker {
+						allMarker = false
+						break
+					}
+				}
+				if allMarker && len(closeTrimmed) >= markerLen {
+					closed = true
+					break
+				}
+				// Check proper closing fence: marker chars followed by optional whitespace
+				markerCount := 0
+				for j := 0; j < len(closeTrimmed); j++ {
+					if closeTrimmed[j] == marker {
+						markerCount++
+					} else {
+						break
+					}
+				}
+				if markerCount >= markerLen && strings.TrimSpace(closeTrimmed[markerCount:]) == "" {
+					closed = true
+					break
+				}
+			}
+			codeLines = append(codeLines, lines[i])
+			i++
+		}
+		if !closed {
+			continue
+		}
+
+		code := strings.Join(codeLines, "\n")
+		if code == "" || lang == "" {
+			continue
+		}
+
+		// Map language to virtual filename for tree-sitter detection
+		filename := langToFilename(lang)
+		if filename == "" {
+			continue
+		}
+
+		result := s.highlightSvc.HighlightInRepo(ctx, owner, repo, ref, filename, []byte(code))
+		results = append(results, CodeBlockHighlight{
+			Language:   lang,
+			Code:       code,
+			Highlights: result.Highlights,
+		})
+	}
+	return results
+}
+
+// langToFilename maps a markdown code fence language to a virtual filename
+// for tree-sitter language detection.
+func langToFilename(lang string) string {
+	lang = strings.ToLower(strings.TrimSpace(lang))
+	m := map[string]string{
+		"go": "s.go", "golang": "s.go",
+		"js": "s.js", "javascript": "s.js",
+		"ts": "s.ts", "typescript": "s.ts",
+		"tsx": "s.tsx", "jsx": "s.jsx",
+		"py": "s.py", "python": "s.py",
+		"rb": "s.rb", "ruby": "s.rb",
+		"rs": "s.rs", "rust": "s.rs",
+		"sh": "s.sh", "bash": "s.sh", "zsh": "s.sh", "shell": "s.sh",
+		"java": "s.java", "c": "s.c",
+		"cc": "s.cpp", "cpp": "s.cpp", "cxx": "s.cpp", "c++": "s.cpp",
+		"cs": "s.cs", "csharp": "s.cs",
+		"php": "s.php", "swift": "s.swift",
+		"kt": "s.kt", "kotlin": "s.kt",
+		"scala": "s.scala", "lua": "s.lua",
+		"sql": "s.sql", "html": "s.html",
+		"css": "s.css", "scss": "s.scss",
+		"xml": "s.xml", "json": "s.json",
+		"yaml": "s.yaml", "yml": "s.yaml",
+		"toml":       "s.toml",
+		"dockerfile": "Dockerfile", "makefile": "Makefile", "make": "Makefile",
+	}
+	if f, ok := m[lang]; ok {
+		return f
+	}
+	clean := strings.Map(func(r rune) rune {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '+' || r == '_' || r == '-' {
+			return r
+		}
+		return -1
+	}, lang)
+	if clean == "" {
+		return ""
+	}
+	return "s." + clean
 }
 
 // unused import guard

@@ -15,30 +15,19 @@ func parsePositiveInt(raw string, fallback int) int {
 	if raw == "" {
 		return fallback
 	}
+	const maxSafe = 1_000_000
 	var n int
 	for _, ch := range raw {
 		if ch < '0' || ch > '9' {
 			return fallback
 		}
 		n = n*10 + int(ch-'0')
+		if n > maxSafe {
+			return fallback
+		}
 	}
 	if n <= 0 {
 		return fallback
 	}
 	return n
-}
-
-func paginateSlice[T any](items []T, page, perPage int) []T {
-	if perPage <= 0 {
-		return items
-	}
-	start := (page - 1) * perPage
-	if start >= len(items) {
-		return []T{}
-	}
-	end := start + perPage
-	if end > len(items) {
-		end = len(items)
-	}
-	return items[start:end]
 }

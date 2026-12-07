@@ -14,23 +14,14 @@ var defaultAdminRouteCIDRs = []string{
 }
 
 type adminRouteAccess struct {
-	allowList []*net.IPNet
-	clientIP  func(*http.Request) string
+	allowList  []*net.IPNet
+	ipResolver clientIPResolver
 }
 
-func newAdminRouteAccess(cidrs []string, clientIP func(*http.Request) string) adminRouteAccess {
-	if clientIP == nil {
-		clientIP = func(r *http.Request) string {
-			host, _, err := net.SplitHostPort(strings.TrimSpace(r.RemoteAddr))
-			if err == nil && host != "" {
-				return host
-			}
-			return strings.TrimSpace(r.RemoteAddr)
-		}
-	}
+func newAdminRouteAccess(cidrs []string, ipResolver clientIPResolver) adminRouteAccess {
 	return adminRouteAccess{
-		allowList: parseAdminRouteCIDRs(cidrs),
-		clientIP:  clientIP,
+		allowList:  parseAdminRouteCIDRs(cidrs),
+		ipResolver: ipResolver,
 	}
 }
 
@@ -79,7 +70,7 @@ func (a adminRouteAccess) allows(r *http.Request) bool {
 	if len(a.allowList) == 0 {
 		return false
 	}
-	ip := net.ParseIP(strings.TrimSpace(a.clientIP(r)))
+	ip := net.ParseIP(a.ipResolver.clientIPFromRequest(r))
 	if ip == nil {
 		return false
 	}

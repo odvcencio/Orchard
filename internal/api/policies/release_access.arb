@@ -1,0 +1,9 @@
+rule ReleaseAccessPolicy priority 1 {
+    when {
+        policy.release_allowlist_enabled == true
+        and repo.owner_is_user == true
+        and repo.owner_release_allowed == true
+    }
+    then EnableReleases {}
+    otherwise DisableReleases {}
+}

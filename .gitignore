@@ -1,4 +1,9 @@
 /orchard
+/orchard-mcp
+/orchard-static
+/graft-static
+.next/
+.superpowers/
 *.exe
 *.wasm
 !frontend/public/orchard.wasm
@@ -10,3 +15,6 @@
 *.sqlite
 /data/
 .validate-stack.env
+docs/superpowers/
+go.work
+go.work.sum

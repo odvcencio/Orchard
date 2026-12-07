@@ -74,6 +74,7 @@ func TestLoadInvalidEnvValuesDoNotOverrideDefaults(t *testing.T) {
 	t.Setenv("ORCHARD_REQUIRE_PRIVATE_REPO_PLAN", "not-a-bool")
 	t.Setenv("ORCHARD_MAX_PRIVATE_REPOS_PER_USER", "-2")
 	t.Setenv("ORCHARD_PRIVATE_REPO_ALLOWED_USERS", ",, ,")
+	t.Setenv("ORCHARD_RELEASE_ALLOWED_USERS", ",, ,")
 	t.Setenv("ORCHARD_TRUSTED_PROXIES", ",, ,")
 	t.Setenv("ORCHARD_CORS_ALLOW_ORIGINS", ",  ,")
 
@@ -102,6 +103,9 @@ func TestLoadInvalidEnvValuesDoNotOverrideDefaults(t *testing.T) {
 	}
 	if cfg.Launch.PrivateRepoAllowedUsers != nil {
 		t.Fatalf("Launch.PrivateRepoAllowedUsers = %#v, want nil", cfg.Launch.PrivateRepoAllowedUsers)
+	}
+	if cfg.Launch.ReleaseAllowedUsers != nil {
+		t.Fatalf("Launch.ReleaseAllowedUsers = %#v, want nil", cfg.Launch.ReleaseAllowedUsers)
 	}
 	if cfg.Server.TrustedProxies != nil {
 		t.Fatalf("Server.TrustedProxies = %#v, want nil", cfg.Server.TrustedProxies)
@@ -211,10 +215,21 @@ func TestValidateServe(t *testing.T) {
 			wantErr: "storage.path must be configured",
 		},
 		{
+			name: "sqlite tenancy is rejected",
+			cfg: &Config{
+				Auth:     AuthConfig{JWTSecret: "1234567890abcdef"},
+				Storage:  StorageConfig{Path: "data/repos"},
+				Database: DatabaseConfig{Driver: "sqlite"},
+				Tenancy:  TenancyConfig{Enabled: true},
+			},
+			wantErr: "tenancy requires postgres",
+		},
+		{
 			name: "valid serve config passes",
 			cfg: &Config{
-				Auth:    AuthConfig{JWTSecret: "1234567890abcdef"},
-				Storage: StorageConfig{Path: "data/repos"},
+				Auth:     AuthConfig{JWTSecret: "1234567890abcdef"},
+				Storage:  StorageConfig{Path: "data/repos"},
+				Database: DatabaseConfig{Driver: "postgres"},
 			},
 		},
 	}

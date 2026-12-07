@@ -1,0 +1,67 @@
+# Orchard self-hosted configuration example
+# Copy to orchard.yaml and run: orchard serve --config orchard.yaml
+# Every setting below can also be overridden by ORCHARD_* environment variables.
+
+server:
+  host: "0.0.0.0"
+  port: 3000
+
+  # Optional Git/Graft SSH server (set ssh_port > 0 to enable)
+  # ssh_host: "0.0.0.0"
+  # ssh_port: 2222
+  # ssh_host_key_path: "data/ssh_host_ed25519_key"
+  # ssh_advertised_host: "code.example.com"
+  # ssh_advertised_port: 2222
+  # ssh_user: "git"
+
+  # Optional direct TLS (leave empty when terminating TLS at a reverse proxy)
+  # tls_cert_path: "/etc/orchard/tls.crt"
+  # tls_key_path: "/etc/orchard/tls.key"
+
+  # Reverse proxy CIDRs trusted for X-Forwarded-For / X-Forwarded-Proto
+  # trusted_proxies:
+  #   - "127.0.0.1/32"
+  #   - "10.0.0.0/8"
+
+  # Optional CORS origins for external API clients
+  # cors_allowed_origins:
+  #   - "https://code.example.com"
+
+database:
+  # Use "sqlite" for zero-dependency single-binary deployments,
+  # or "postgres" for production / multi-tenant deployments.
+  driver: "sqlite"
+  dsn: "orchard.db"
+
+  # PostgreSQL example:
+  # driver: "postgres"
+  # dsn: "postgres://orchard:orchard@localhost:5432/orchard?sslmode=disable"
+  # max_conns: 25
+  # min_conns: 2
+  # max_conn_lifetime: 30m
+  # max_conn_idle_time: 5m
+
+storage:
+  # Directory for bare Graft/Git repositories, indexes, and compiled bespoke grammars
+  path: "data/repos"
+
+auth:
+  # REQUIRED: replace with a strong random secret (>= 16 characters, e.g. `openssl rand -hex 32`)
+  # Or pass via ORCHARD_JWT_SECRET environment variable.
+  jwt_secret: "replace-with-a-strong-random-secret"
+  token_duration: "15m"
+
+tenancy:
+  # Multi-tenant isolation (PostgreSQL only)
+  enabled: false
+  header: "X-Orchard-Tenant-ID"
+  default_tenant_id: ""
+
+launch:
+  # Self-hosted instances allow unlimited public and private repos by default (0 = unlimited).
+  restrict_to_public_repos: false
+  max_public_repos_per_user: 0
+  require_private_repo_plan: false
+  max_private_repos_per_user: 0
+  private_repo_allowed_users: []
+  release_allowed_users: []

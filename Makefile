@@ -1,22 +1,22 @@
-.PHONY: all build frontend embed clean validate-up validate-smoke validate-all validate-down validate-ps validate-logs
+.PHONY: all build check test clean validate-up validate-smoke validate-all validate-down validate-ps validate-logs
 
 all: build
 
-# Build frontend
-frontend:
-	cd frontend && npm run build
+# Validate strict .gsx components and run Go vet
+check:
+	go vet ./...
+	@if command -v gosx >/dev/null 2>&1; then gosx check ./internal/gosxui/gsxsrc/chrome.gsx; fi
 
-# Copy frontend dist into Go embed directory
-embed: frontend
-	rm -rf internal/web/dist
-	cp -r frontend/dist internal/web/dist
+# Run full Go test suite (API, Graft/Git wire protocols, dynamic bespoke grammars, GoSX UI)
+test:
+	TMPDIR=/tmp go test -race ./...
 
-# Build the orchard binary (requires embed step first)
-build: embed
-	go build -o orchard ./cmd/orchard
+# Build the single pure-Go GoSX Orchard binary (UI + API + Graft + Git + MCP)
+build:
+	CGO_ENABLED=0 go build -ldflags="-s -w" -o orchard ./cmd/orchard
 
 clean:
-	rm -rf orchard frontend/dist internal/web/dist
+	rm -rf orchard
 
 validate-up:
 	./scripts/validate-isolated.sh up

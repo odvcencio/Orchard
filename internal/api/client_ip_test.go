@@ -42,21 +42,30 @@ func TestClientIPResolverTrustsConfiguredProxyCIDR(t *testing.T) {
 	}
 }
 
-func TestAdminRouteAccessUsesTrustedProxyResolver(t *testing.T) {
-	resolver := newClientIPResolver([]string{"10.0.0.0/8"})
-	access := newAdminRouteAccess([]string{"203.0.113.0/24"}, resolver.clientIPFromRequest)
+func TestAdminRouteAccessRespectsForwardedHeadersFromTrustedProxy(t *testing.T) {
+	resolver := newClientIPResolver([]string{"10.4.5.0/24"})
+	access := newAdminRouteAccess([]string{"203.0.113.0/24"}, resolver)
 
-	allowedReq := httptest.NewRequest(http.MethodGet, "/admin/health", nil)
-	allowedReq.RemoteAddr = "10.4.5.6:4000"
-	allowedReq.Header.Set("X-Forwarded-For", "203.0.113.7")
-	if !access.allows(allowedReq) {
-		t.Fatal("allows() = false, want true for trusted proxy + allowlisted client")
+	// Trusted proxy forwards an allowlisted IP — should be allowed.
+	req := httptest.NewRequest(http.MethodGet, "/admin/health", nil)
+	req.RemoteAddr = "10.4.5.6:4000"
+	req.Header.Set("X-Forwarded-For", "203.0.113.7")
+	if !access.allows(req) {
+		t.Fatal("allows() = false, want true when trusted proxy forwards allowlisted IP")
 	}
 
-	blockedReq := httptest.NewRequest(http.MethodGet, "/admin/health", nil)
-	blockedReq.RemoteAddr = "198.51.100.10:4000"
-	blockedReq.Header.Set("X-Forwarded-For", "203.0.113.7")
-	if access.allows(blockedReq) {
-		t.Fatal("allows() = true, want false when forwarded header comes from untrusted proxy")
+	// Untrusted proxy forwards an allowlisted IP — should be denied (uses RemoteAddr).
+	req2 := httptest.NewRequest(http.MethodGet, "/admin/health", nil)
+	req2.RemoteAddr = "192.0.2.1:4000"
+	req2.Header.Set("X-Forwarded-For", "203.0.113.7")
+	if access.allows(req2) {
+		t.Fatal("allows() = true, want false when untrusted proxy forwards allowlisted IP")
+	}
+
+	// Direct connection from allowlisted IP — should be allowed.
+	req3 := httptest.NewRequest(http.MethodGet, "/admin/health", nil)
+	req3.RemoteAddr = "203.0.113.8:4000"
+	if !access.allows(req3) {
+		t.Fatal("allows() = false, want true for allowlisted RemoteAddr")
 	}
 }

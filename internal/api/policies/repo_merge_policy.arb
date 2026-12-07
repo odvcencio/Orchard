@@ -1,0 +1,23 @@
+rule AllowStructuralRepoMergeMethod priority 1 {
+    when {
+        request.method == "structural"
+        and repo.allow_structural == true
+    }
+    then AllowRepoMergeMethod {}
+}
+
+rule AllowSquashRepoMergeMethod priority 2 {
+    when {
+        request.method == "squash"
+        and repo.allow_squash == true
+    }
+    then AllowRepoMergeMethod {}
+}
+
+rule AllowRebaseRepoMergeMethod priority 3 {
+    when {
+        request.method == "rebase"
+        and repo.allow_rebase == true
+    }
+    then AllowRepoMergeMethod {}
+}

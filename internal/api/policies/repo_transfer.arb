@@ -1,0 +1,26 @@
+rule InstanceAdminTransferRepo priority 1 {
+    when {
+        actor.is_instance_admin == true
+        and target.exists == true
+    }
+    then AllowRepoTransfer {}
+}
+
+rule OwnerTransferRepoToUser priority 2 {
+    when {
+        source.has_ownership_control == true
+        and target.exists == true
+        and target.is_user == true
+    }
+    then AllowRepoTransfer {}
+}
+
+rule OwnerTransferRepoToOwnedOrg priority 3 {
+    when {
+        source.has_ownership_control == true
+        and target.exists == true
+        and target.is_org == true
+        and actor.is_target_org_owner == true
+    }
+    then AllowRepoTransfer {}
+}

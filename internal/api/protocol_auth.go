@@ -34,6 +34,20 @@ func (s *Server) authorizeProtocolRepoAccess(r *http.Request, owner, repo string
 	if !authenticated || user == nil {
 		return http.StatusUnauthorized, fmt.Errorf("authentication required")
 	}
+
+	// Enforce agent token restrictions for protocol access.
+	if claims := auth.GetClaims(r.Context()); claims != nil && claims.IsAgent() {
+		if !claims.CanAccessRepo(repoModel.ID) {
+			return http.StatusForbidden, fmt.Errorf("token is scoped to a different repository")
+		}
+		if write && !claims.HasScope("write") && !claims.HasScope("*") {
+			return http.StatusForbidden, fmt.Errorf("agent token scope insufficient")
+		}
+		if !write && !claims.HasScope("read") && !claims.HasScope("write") && !claims.HasScope("*") {
+			return http.StatusForbidden, fmt.Errorf("agent token scope insufficient")
+		}
+	}
+
 	if write {
 		ready, reasons, err := s.accountOnboardingStatus(r.Context(), user.ID)
 		if err != nil {
@@ -95,28 +109,9 @@ func (s *Server) authenticateProtocolUser(r *http.Request) (*models.User, bool, 
 }
 
 func (s *Server) userHasRepoAccess(ctx context.Context, repo *models.Repository, userID int64, write bool) (bool, error) {
-	if repo.OwnerUserID != nil && *repo.OwnerUserID == userID {
-		return true, nil
+	action := repoActionRead
+	if write {
+		action = repoActionPush
 	}
-
-	if repo.OwnerOrgID != nil {
-		if _, err := s.db.GetOrgMember(ctx, *repo.OwnerOrgID, userID); err == nil {
-			return true, nil
-		} else if !errors.Is(err, sql.ErrNoRows) {
-			return false, err
-		}
-	}
-
-	collab, err := s.db.GetCollaborator(ctx, repo.ID, userID)
-	if err == nil {
-		if !write {
-			return true, nil
-		}
-		return collab.Role == "write" || collab.Role == "admin", nil
-	}
-	if !errors.Is(err, sql.ErrNoRows) {
-		return false, err
-	}
-
-	return false, nil
+	return s.userHasRepoPermission(ctx, repo, userID, action)
 }

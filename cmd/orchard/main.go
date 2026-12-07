@@ -2,21 +2,31 @@ package main
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"crypto/x509"
+	"encoding/pem"
 	"flag"
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
+	"github.com/odvcencio/graft/pkg/pqc"
 	"github.com/odvcencio/orchard/internal/api"
 	"github.com/odvcencio/orchard/internal/auth"
 	"github.com/odvcencio/orchard/internal/config"
 	"github.com/odvcencio/orchard/internal/database"
+	"github.com/odvcencio/orchard/internal/gitinterop"
 	"github.com/odvcencio/orchard/internal/service"
+	"golang.org/x/crypto/ssh"
 )
 
 var legacyTrustAllProxyCIDRs = []string{
@@ -26,7 +36,22 @@ var legacyTrustAllProxyCIDRs = []string{
 
 func main() {
 	if len(os.Args) < 2 {
-		fmt.Fprintf(os.Stderr, "Usage: orchard <command>\n\nCommands:\n  serve    Start the server\n  migrate  Run database migrations\n")
+		fmt.Fprintf(os.Stderr, `Usage: orchard <command>
+
+Server commands:
+  serve      Start the server
+  migrate    Run database migrations
+  mcp        Start MCP server (stdin/stdout)
+
+Client commands:
+  whoami     Show current user
+  repos      List your repositories
+  repo       Repository management (create)
+  prs        List pull requests
+  pr         Pull request management (create, merge, view)
+  issues     List issues
+  token      Agent token management (create, list, revoke)
+`)
 		os.Exit(1)
 	}
 
@@ -35,6 +60,22 @@ func main() {
 		cmdServe(os.Args[2:])
 	case "migrate":
 		cmdMigrate(os.Args[2:])
+	case "mcp":
+		cmdMCP(os.Args[2:])
+	case "whoami":
+		cmdWhoami(os.Args[2:])
+	case "repos":
+		cmdRepos(os.Args[2:])
+	case "repo":
+		cmdRepo(os.Args[2:])
+	case "prs":
+		cmdPRs(os.Args[2:])
+	case "pr":
+		cmdPR(os.Args[2:])
+	case "issues":
+		cmdIssues(os.Args[2:])
+	case "token":
+		cmdToken(os.Args[2:])
 	default:
 		fmt.Fprintf(os.Stderr, "unknown command: %s\n", os.Args[1])
 		os.Exit(1)
@@ -86,12 +127,13 @@ func cmdServe(args []string) {
 
 	dur, err := time.ParseDuration(cfg.Auth.TokenDuration)
 	if err != nil {
-		dur = 24 * time.Hour
+		dur = 15 * time.Minute
 	}
 	authSvc := auth.NewService(cfg.Auth.JWTSecret, dur)
 	repoSvc := service.NewRepoService(db, cfg.Storage.Path)
+	configuredBaseURL := strings.TrimSpace(os.Getenv("ORCHARD_BASE_URL"))
 	serverOpts := api.ServerOptions{
-		EnableAsyncIndexing:      envBool("ORCHARD_ENABLE_ASYNC_INDEXING"),
+		EnableAsyncIndexing:      envBoolDefault("ORCHARD_ENABLE_ASYNC_INDEXING", true),
 		IndexWorkerCount:         envInt("ORCHARD_INDEX_WORKER_COUNT", 2),
 		IndexWorkerPoll:          envDuration("ORCHARD_INDEX_WORKER_POLL_INTERVAL", 250*time.Millisecond),
 		EnableAdminHealth:        envBool("ORCHARD_ENABLE_ADMIN_HEALTH"),
@@ -107,22 +149,29 @@ func cmdServe(args []string) {
 		RequirePrivatePlan:       cfg.Launch.RequirePrivateRepoPlan,
 		MaxPrivateRepos:          cfg.Launch.MaxPrivateReposPerUser,
 		PrivateRepoAllowed:       cfg.Launch.PrivateRepoAllowedUsers,
+		ReleaseAllowed:           cfg.Launch.ReleaseAllowedUsers,
 		RequireVerifiedEmail:     envBool("ORCHARD_REQUIRE_VERIFIED_EMAIL"),
 		RequirePasskeyEnrollment: envBool("ORCHARD_REQUIRE_PASSKEY_ENROLLMENT"),
 		EnableOrganizations:      envBool("ORCHARD_ENABLE_ORGANIZATIONS"),
 		BootstrapSSHToken:        strings.TrimSpace(os.Getenv("ORCHARD_BOOTSTRAP_SSH_TOKEN")),
-
+		PolarWebhookSecret:       strings.TrimSpace(os.Getenv("ORCHARD_POLAR_WEBHOOK_SECRET")),
+		PolarProductIDs:          parseCSVEnv("ORCHARD_POLAR_PRIVATE_REPO_PRODUCT_IDS"),
+		ResendAPIKey:             os.Getenv("RESEND_API_KEY"),
+		EmailFromAddress:         os.Getenv("ORCHARD_EMAIL_FROM"),
+		BaseURL:                  envStringDefault("ORCHARD_BASE_URL", "https://orchard.m31labs.dev"),
+		GitSSHEnabled:            cfg.Server.SSHPort > 0,
+		GitSSHAdvertisedHost:     gitSSHAdvertisedHost(cfg, configuredBaseURL),
+		GitSSHAdvertisedPort:     gitSSHAdvertisedPort(cfg),
+		GitSSHUser:               gitSSHUser(cfg),
 	}
 	server := api.NewServerWithOptions(db, authSvc, repoSvc, serverOpts)
 	workerCtx, workerCancel := context.WithCancel(context.Background())
 	defer workerCancel()
-	if serverOpts.EnableAsyncIndexing {
-		if err := server.StartBackgroundWorkers(workerCtx); err != nil {
-			slog.Error("start background workers", "error", err)
-			os.Exit(1)
-		}
-		defer server.StopBackgroundWorkersNow()
+	if err := server.StartBackgroundWorkers(workerCtx); err != nil {
+		slog.Error("start background workers", "error", err)
+		os.Exit(1)
 	}
+	defer server.StopBackgroundWorkersNow()
 
 	httpServer := &http.Server{
 		Addr:         cfg.Addr(),
@@ -131,18 +180,54 @@ func cmdServe(args []string) {
 		WriteTimeout: 60 * time.Second,
 		IdleTimeout:  120 * time.Second,
 	}
+	tlsEnabled := strings.TrimSpace(cfg.Server.TLSCertPath) != "" && strings.TrimSpace(cfg.Server.TLSKeyPath) != ""
+	if tlsEnabled {
+		httpServer.TLSConfig = pqc.NewTLSConfig()
+	}
+
+	var sshServer *gitinterop.SSHServer
+	if cfg.Server.SSHPort > 0 {
+		signer, err := loadOrCreateSSHHostSigner(cfg.Server.SSHHostKeyPath)
+		if err != nil {
+			slog.Error("load ssh host key", "error", err)
+			os.Exit(1)
+		}
+		sshServer, err = server.NewGitSSHServer([]ssh.Signer{signer})
+		if err != nil {
+			slog.Error("init ssh server", "error", err)
+			os.Exit(1)
+		}
+	}
 
 	// Graceful shutdown
 	done := make(chan os.Signal, 1)
-	signal.Notify(done, os.Interrupt)
+	signal.Notify(done, os.Interrupt, syscall.SIGTERM)
+	defer signal.Stop(done)
 
 	go func() {
+		if tlsEnabled {
+			slog.Info("orchard listening with post-quantum TLS 1.3", "addr", cfg.Addr(), "pqc_kem", "X25519MLKEM768")
+			if err := httpServer.ListenAndServeTLS(cfg.Server.TLSCertPath, cfg.Server.TLSKeyPath); err != http.ErrServerClosed {
+				slog.Error("listen tls", "error", err)
+				os.Exit(1)
+			}
+			return
+		}
 		slog.Info("orchard listening", "addr", cfg.Addr())
 		if err := httpServer.ListenAndServe(); err != http.ErrServerClosed {
 			slog.Error("listen", "error", err)
 			os.Exit(1)
 		}
 	}()
+	if sshServer != nil {
+		go func() {
+			slog.Info("orchard ssh listening", "addr", cfg.SSHAddr())
+			if err := sshServer.ListenAndServe(cfg.SSHAddr()); err != nil {
+				slog.Error("ssh listen", "error", err)
+				os.Exit(1)
+			}
+		}()
+	}
 
 	<-done
 	slog.Info("shutting down")
@@ -150,6 +235,9 @@ func cmdServe(args []string) {
 	server.StopBackgroundWorkersNow()
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
+	if sshServer != nil {
+		_ = sshServer.Close()
+	}
 	httpServer.Shutdown(ctx)
 }
 
@@ -185,23 +273,23 @@ func openDB(cfg *config.Config) (database.DB, error) {
 	case "sqlite":
 		return database.OpenSQLite(cfg.Database.DSN)
 	case "postgres":
-		return database.OpenPostgres(cfg.Database.DSN)
+		pool := database.PoolConfig{
+			MaxConns:        cfg.Database.MaxConns,
+			MinConns:        cfg.Database.MinConns,
+			MaxConnLifetime: cfg.Database.MaxConnLifetime,
+			MaxConnIdleTime: cfg.Database.MaxConnIdleTime,
+		}
+		return database.OpenPostgres(cfg.Database.DSN, pool)
 	default:
 		return nil, fmt.Errorf("unsupported database driver: %s", cfg.Database.Driver)
 	}
 }
 
 func validateServeConfig(cfg *config.Config) error {
-	if cfg.Auth.JWTSecret == "" || cfg.Auth.JWTSecret == "change-me-in-production" {
-		return fmt.Errorf("ORCHARD_JWT_SECRET must be set to a non-default value (example: ORCHARD_JWT_SECRET=dev-jwt-secret-change-this)")
+	if cfg == nil {
+		return fmt.Errorf("config is required")
 	}
-	if len(cfg.Auth.JWTSecret) < 16 {
-		return fmt.Errorf("ORCHARD_JWT_SECRET must be at least 16 characters (current length: %d)", len(cfg.Auth.JWTSecret))
-	}
-	if cfg.Storage.Path == "" {
-		return fmt.Errorf("storage.path must be configured")
-	}
-	return nil
+	return cfg.ValidateServe()
 }
 
 func parseAdminCIDRs(name string) []string {
@@ -239,6 +327,70 @@ func parseCSVEnv(name string) []string {
 	return out
 }
 
+func gitSSHAdvertisedHost(cfg *config.Config, baseURL string) string {
+	if cfg != nil && strings.TrimSpace(cfg.Server.SSHAdvertisedHost) != "" {
+		return strings.TrimSpace(cfg.Server.SSHAdvertisedHost)
+	}
+	if parsed, err := url.Parse(strings.TrimSpace(baseURL)); err == nil && parsed.Hostname() != "" {
+		return parsed.Hostname()
+	}
+	if cfg != nil {
+		host := strings.TrimSpace(cfg.Server.Host)
+		switch host {
+		case "", "0.0.0.0", "::":
+			return ""
+		default:
+			return host
+		}
+	}
+	return ""
+}
+
+func gitSSHAdvertisedPort(cfg *config.Config) int {
+	if cfg != nil && cfg.Server.SSHAdvertisedPort > 0 {
+		return cfg.Server.SSHAdvertisedPort
+	}
+	if cfg != nil && cfg.Server.SSHPort > 0 {
+		return cfg.Server.SSHPort
+	}
+	return 22
+}
+
+func gitSSHUser(cfg *config.Config) string {
+	if cfg != nil && strings.TrimSpace(cfg.Server.SSHUser) != "" {
+		return strings.TrimSpace(cfg.Server.SSHUser)
+	}
+	return "git"
+}
+
+func loadOrCreateSSHHostSigner(path string) (ssh.Signer, error) {
+	data, err := os.ReadFile(path)
+	if err == nil {
+		return ssh.ParsePrivateKey(data)
+	}
+	if !os.IsNotExist(err) {
+		return nil, err
+	}
+
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return nil, err
+	}
+
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	der, err := x509.MarshalPKCS8PrivateKey(priv)
+	if err != nil {
+		return nil, err
+	}
+	block := &pem.Block{Type: "PRIVATE KEY", Bytes: der}
+	if err := os.WriteFile(path, pem.EncodeToMemory(block), 0o600); err != nil {
+		return nil, err
+	}
+	return ssh.NewSignerFromKey(priv)
+}
+
 func envInt(name string, fallback int) int {
 	raw := strings.TrimSpace(os.Getenv(name))
 	if raw == "" {
@@ -261,4 +413,12 @@ func envDuration(name string, fallback time.Duration) time.Duration {
 		return fallback
 	}
 	return value
+}
+
+func envStringDefault(name, fallback string) string {
+	raw := strings.TrimSpace(os.Getenv(name))
+	if raw == "" {
+		return fallback
+	}
+	return raw
 }

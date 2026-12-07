@@ -1,0 +1,86 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "orchard.fullname" . }}-api
+  labels:
+    {{- include "orchard.labels" . | nindent 4 }}
+    {{- include "orchard.api.selectorLabels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.api.replicas }}
+  selector:
+    matchLabels:
+      {{- include "orchard.api.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "orchard.api.selectorLabels" . | nindent 8 }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+      containers:
+        - name: api
+          image: "{{ .Values.api.image.repository }}:{{ .Values.api.image.tag }}"
+          imagePullPolicy: {{ .Values.api.image.pullPolicy }}
+          args: ["serve"]
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+          ports:
+            - name: http
+              containerPort: 3000
+              protocol: TCP
+          envFrom:
+            - configMapRef:
+                name: {{ include "orchard.fullname" . }}
+          env:
+            - name: ORCHARD_JWT_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "orchard.secretName" . }}
+                  key: {{ .Values.config.auth.existingSecretKey | default "jwt-secret" }}
+            {{- if .Values.postgresql.enabled }}
+            - name: DATABASE_PASSWORD
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "orchard.postgresSecretName" . }}
+                  key: password
+            {{- end }}
+            - name: ORCHARD_DB_DSN
+              {{- if .Values.externalDatabase.dsn }}
+              value: {{ .Values.externalDatabase.dsn | quote }}
+              {{- else if .Values.postgresql.enabled }}
+              value: {{ include "orchard.databaseDSN" . | quote }}
+              {{- else }}
+              value: "/data/orchard.db"
+              {{- end }}
+          volumeMounts:
+            - name: data
+              mountPath: /data
+            - name: tmp
+              mountPath: /tmp
+          resources:
+            {{- toYaml .Values.api.resources | nindent 12 }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 15
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 3
+            periodSeconds: 5
+      serviceAccountName: {{ include "orchard.fullname" . }}
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: {{ include "orchard.fullname" . }}-data
+        - name: tmp
+          emptyDir: {}

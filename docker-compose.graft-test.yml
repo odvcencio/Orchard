@@ -1,0 +1,48 @@
+services:
+  orchard:
+    image: debian:bookworm-slim
+    entrypoint: ["/usr/local/bin/orchard", "serve"]
+    environment:
+      ORCHARD_HOST: 0.0.0.0
+      ORCHARD_PORT: 3000
+      ORCHARD_DB_DRIVER: sqlite
+      ORCHARD_DB_DSN: /data/orchard-test.db
+      ORCHARD_STORAGE_PATH: /data/repos
+      ORCHARD_JWT_SECRET: graft-test-secret
+      ORCHARD_CORS_ALLOW_ORIGINS: "*"
+      ORCHARD_BOOTSTRAP_SSH_TOKEN: test-bootstrap
+      ORCHARD_ENABLE_PPROF: "true"
+      ORCHARD_ENABLE_ASYNC_INDEXING: "true"
+    volumes:
+      - ./orchard-static:/usr/local/bin/orchard:ro
+      - graft-test-data:/data
+    ports:
+      - "3210:3000"
+    mem_limit: 4000m
+    memswap_limit: 4000m
+    cpus: 2.0
+    pids_limit: 512
+  graft-client:
+    image: debian:bookworm-slim
+    entrypoint: ["sleep", "infinity"]
+    depends_on:
+      - orchard
+    environment:
+      GRAFT_AUTHOR: "test <test@example.com>"
+      GOT_PARSE_MEMORY_BUDGET_MB: "128"
+      GRAFT_ENTITY_MEMORY_MB: "32"
+    volumes:
+      - ./graft-static:/usr/local/bin/graft:ro
+      - ./orchard-static:/usr/local/bin/orchard:ro
+      - ./test-graft.sh:/test-graft.sh:ro
+      - type: bind
+        source: ${GOTREESITTER_PATH:-../gotreesitter}
+        target: /src/gotreesitter
+        read_only: true
+    mem_limit: 4000m
+    memswap_limit: 4000m
+    cpus: 2.0
+    pids_limit: 512
+
+volumes:
+  graft-test-data:

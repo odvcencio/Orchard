@@ -105,6 +105,31 @@ func TestMiddlewareRejectsInvalidBearerToken(t *testing.T) {
 	}
 }
 
+func TestMiddlewarePassesThroughInvalidSessionCookie(t *testing.T) {
+	svc := NewService("test-secret-1234567890", time.Hour)
+	nextCalled := false
+	handler := Middleware(svc)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		nextCalled = true
+		if claims := GetClaims(r.Context()); claims != nil {
+			t.Fatalf("GetClaims() = %+v, want nil", claims)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	}))
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.AddCookie(&http.Cookie{Name: "orchard_session", Value: "bad-token"})
+	rec := httptest.NewRecorder()
+
+	handler.ServeHTTP(rec, req)
+
+	if !nextCalled {
+		t.Fatal("next handler was not called")
+	}
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusNoContent)
+	}
+}
+
 func TestMiddlewareAddsClaimsToContextForValidToken(t *testing.T) {
 	svc := NewService("test-secret-1234567890", time.Hour)
 	token, err := svc.GenerateToken(55, "carol")

@@ -8,10 +8,9 @@ import (
 )
 
 func TestWriteReceivePackLineSidebandCarriesPktLine(t *testing.T) {
-	h := &SmartHTTPHandler{}
 	rec := httptest.NewRecorder()
 
-	h.writeReceivePackLine(rec, "unpack ok\n", true)
+	writeReceivePackLine(rec, "unpack ok\n", true)
 
 	outer := bufio.NewReader(bytes.NewReader(rec.Body.Bytes()))
 	frame, err := readPktLine(outer)
@@ -36,10 +35,9 @@ func TestWriteReceivePackLineSidebandCarriesPktLine(t *testing.T) {
 }
 
 func TestSendReceivePackResultSidebandIncludesInnerFlush(t *testing.T) {
-	h := &SmartHTTPHandler{}
 	rec := httptest.NewRecorder()
 
-	h.sendReceivePackResult(rec, "", []refUpdate{{refName: "refs/heads/main"}}, map[string]string{}, true)
+	sendReceivePackResult(rec, "", []refUpdate{{refName: "refs/heads/main"}}, map[string]string{}, true)
 
 	outer := bufio.NewReader(bytes.NewReader(rec.Body.Bytes()))
 

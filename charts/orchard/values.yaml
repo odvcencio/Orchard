@@ -1,0 +1,66 @@
+api:
+  image:
+    repository: ghcr.io/odvcencio/orchard
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  storage:
+    size: 10Gi
+    storageClass: ""
+
+# Legacy optional frontend deployment (set replicas: 0 for single-binary GoSX UI served by api)
+frontend:
+  image:
+    repository: ghcr.io/odvcencio/orchard
+    tag: "latest"
+    pullPolicy: IfNotPresent
+  replicas: 0
+  resources:
+    requests:
+      cpu: 50m
+      memory: 128Mi
+    limits:
+      cpu: 200m
+      memory: 256Mi
+
+ingress:
+  enabled: false
+  className: nginx
+  host: orchard.example.com
+  tls: true
+  tlsSecret: ""
+  annotations: {}
+
+config:
+  database:
+    driver: postgres
+  cors:
+    allowedOrigins: []
+  launch:
+    releaseAllowedUsers: []
+  auth:
+    tokenDuration: 24h
+    jwtSecret: ""
+    existingSecret: ""
+    existingSecretKey: jwt-secret
+  webauthn:
+    origin: ""
+    rpID: ""
+
+postgresql:
+  enabled: true
+  auth:
+    database: orchard
+    username: orchard
+    password: ""
+    existingSecret: ""
+
+externalDatabase:
+  dsn: ""

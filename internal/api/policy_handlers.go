@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/orchard/internal/models"
+	"github.com/odvcencio/orchard/internal/service"
 )
 
 type upsertBranchProtectionRequest struct {
@@ -22,8 +23,14 @@ type upsertBranchProtectionRequest struct {
 	RequiredChecks             []string `json:"required_checks"`
 }
 
+type upsertProtectedTagRuleRequest struct {
+	Enabled     *bool `json:"enabled"`
+	AllowUpdate bool  `json:"allow_update"`
+	AllowDelete bool  `json:"allow_delete"`
+}
+
 func (s *Server) handleUpsertBranchProtection(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -44,6 +51,10 @@ func (s *Server) handleUpsertBranchProtection(w http.ResponseWriter, r *http.Req
 		enabled = *req.Enabled
 	}
 	requiredApprovals := req.RequiredApprovals
+	if req.RequireApprovals && requiredApprovals <= 0 {
+		jsonError(w, "required_approvals must be greater than 0 when require_approvals is enabled", http.StatusBadRequest)
+		return
+	}
 	if requiredApprovals <= 0 {
 		requiredApprovals = 1
 	}
@@ -92,7 +103,7 @@ func (s *Server) handleGetBranchProtection(w http.ResponseWriter, r *http.Reques
 }
 
 func (s *Server) handleDeleteBranchProtection(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -102,6 +113,97 @@ func (s *Server) handleDeleteBranchProtection(w http.ResponseWriter, r *http.Req
 		return
 	}
 	if err := s.prSvc.DeleteBranchProtectionRule(r.Context(), repo.ID, branch); err != nil {
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleListProtectedTagRules(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.authorizeRepoRequest(w, r, false)
+	if !ok {
+		return
+	}
+	rules, err := s.prSvc.ListProtectedTagRules(r.Context(), repo.ID)
+	if err != nil {
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	jsonResponse(w, http.StatusOK, rules)
+}
+
+func (s *Server) handleGetProtectedTagRule(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.authorizeRepoRequest(w, r, false)
+	if !ok {
+		return
+	}
+	pattern := strings.TrimSpace(r.PathValue("pattern"))
+	if pattern == "" {
+		jsonError(w, "pattern is required", http.StatusBadRequest)
+		return
+	}
+	rule, err := s.prSvc.GetProtectedTagRule(r.Context(), repo.ID, pattern)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "protected tag rule not found", http.StatusNotFound)
+			return
+		}
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	jsonResponse(w, http.StatusOK, rule)
+}
+
+func (s *Server) handleUpsertProtectedTagRule(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
+	if !ok {
+		return
+	}
+	pattern := strings.TrimSpace(r.PathValue("pattern"))
+	if pattern == "" {
+		jsonError(w, "pattern is required", http.StatusBadRequest)
+		return
+	}
+
+	var req upsertProtectedTagRuleRequest
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonError(w, "invalid request body", http.StatusBadRequest)
+		return
+	}
+
+	enabled := true
+	if req.Enabled != nil {
+		enabled = *req.Enabled
+	}
+	rule := &models.ProtectedTagRule{
+		RepoID:      repo.ID,
+		Pattern:     pattern,
+		Enabled:     enabled,
+		AllowUpdate: req.AllowUpdate,
+		AllowDelete: req.AllowDelete,
+	}
+	if err := s.prSvc.UpsertProtectedTagRule(r.Context(), rule); err != nil {
+		if errors.Is(err, service.ErrInvalidProtectedTagPattern) {
+			jsonError(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		jsonError(w, "internal error", http.StatusInternalServerError)
+		return
+	}
+	jsonResponse(w, http.StatusOK, rule)
+}
+
+func (s *Server) handleDeleteProtectedTagRule(w http.ResponseWriter, r *http.Request) {
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
+	if !ok {
+		return
+	}
+	pattern := strings.TrimSpace(r.PathValue("pattern"))
+	if pattern == "" {
+		jsonError(w, "pattern is required", http.StatusBadRequest)
+		return
+	}
+	if err := s.prSvc.DeleteProtectedTagRule(r.Context(), repo.ID, pattern); err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -122,7 +224,7 @@ func (s *Server) handleUpsertPRCheckRun(w http.ResponseWriter, r *http.Request) 
 	if !ok {
 		return
 	}
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}

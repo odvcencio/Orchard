@@ -15,9 +15,44 @@ var (
 )
 
 type Claims struct {
-	UserID   int64  `json:"user_id"`
-	Username string `json:"username"`
+	UserID      int64  `json:"user_id"`
+	Username    string `json:"username"`
+	SessionID   string `json:"session_id,omitempty"`
+	AgentName   string `json:"agent_name,omitempty"`
+	AgentType   string `json:"agent_type,omitempty"`
+	AgentScopes string `json:"agent_scopes,omitempty"`
+	AgentRepoID *int64 `json:"agent_repo_id,omitempty"`
 	jwt.RegisteredClaims
+}
+
+// IsAgent returns true if the request was authenticated with an agent token.
+func (c *Claims) IsAgent() bool {
+	return c != nil && c.AgentName != ""
+}
+
+// HasScope returns true if the agent has the given scope (or wildcard).
+func (c *Claims) HasScope(scope string) bool {
+	if c == nil || c.AgentScopes == "" {
+		return false
+	}
+	return c.AgentScopes == "*" || c.AgentScopes == scope
+}
+
+// IsRepoScoped returns true if the agent token is scoped to a specific repo.
+func (c *Claims) IsRepoScoped() bool {
+	return c != nil && c.AgentRepoID != nil
+}
+
+// CanAccessRepo returns true if the agent can access the given repo.
+// Account-wide tokens can access any repo. Repo-scoped tokens only their target repo.
+func (c *Claims) CanAccessRepo(repoID int64) bool {
+	if c == nil {
+		return false
+	}
+	if c.AgentRepoID == nil {
+		return true // account-wide token
+	}
+	return *c.AgentRepoID == repoID
 }
 
 type Service struct {
@@ -48,10 +83,15 @@ func (s *Service) CheckPassword(hash, password string) error {
 }
 
 func (s *Service) GenerateToken(userID int64, username string) (string, error) {
+	return s.GenerateSessionToken(userID, username, "")
+}
+
+func (s *Service) GenerateSessionToken(userID int64, username, sessionID string) (string, error) {
 	now := time.Now()
 	claims := &Claims{
-		UserID:   userID,
-		Username: username,
+		UserID:    userID,
+		Username:  username,
+		SessionID: sessionID,
 		RegisteredClaims: jwt.RegisteredClaims{
 			IssuedAt:  jwt.NewNumericDate(now),
 			ExpiresAt: jwt.NewNumericDate(now.Add(s.duration)),

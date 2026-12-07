@@ -4,8 +4,8 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
-	"crypto/md5"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -52,6 +53,14 @@ func setupTestServerWithOptions(t *testing.T, opts api.ServerOptions) (*api.Serv
 	authSvc := auth.NewService("test-secret", 24*time.Hour)
 	repoSvc := service.NewRepoService(db, storagePath)
 	server := api.NewServerWithOptions(db, authSvc, repoSvc, opts)
+	workerCtx, workerCancel := context.WithCancel(context.Background())
+	if err := server.StartBackgroundWorkers(workerCtx); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		workerCancel()
+		server.StopBackgroundWorkersNow()
+	})
 	return server, db
 }
 
@@ -101,6 +110,47 @@ func TestRegisterPasswordless(t *testing.T) {
 	}
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("get user: expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestLogoutRevokesSession(t *testing.T) {
+	server, _ := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	token := registerAndGetToken(t, ts.URL, "alice")
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/logout", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("logout: expected 204, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/user", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("get user after logout: expected 401, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/refresh", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("refresh after logout: expected 401, got %d", resp.StatusCode)
 	}
 	resp.Body.Close()
 }
@@ -899,8 +949,8 @@ func TestCORSPreflightReturnsHeaders(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("cors preflight: expected 204, got %d", resp.StatusCode)
 	}
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "*" {
-		t.Fatalf("cors preflight: expected allow-origin '*', got %q", got)
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://example.test" {
+		t.Fatalf("cors preflight: expected allow-origin 'https://example.test', got %q", got)
 	}
 	if got := resp.Header.Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
 		t.Fatalf("cors preflight: expected POST in allow-methods, got %q", got)
@@ -1393,7 +1443,9 @@ func TestCollaboratorWriteAccessLifecycle(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	resp, err = http.Get(ts.URL + "/api/v1/repos/alice/repo/collaborators")
+	req, _ = http.NewRequest("GET", ts.URL+"/api/v1/repos/alice/repo/collaborators", nil)
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	resp, err = http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1401,8 +1453,11 @@ func TestCollaboratorWriteAccessLifecycle(t *testing.T) {
 		t.Fatalf("list collaborators: expected 200, got %d", resp.StatusCode)
 	}
 	var collabs []struct {
-		Username string `json:"username"`
-		Role     string `json:"role"`
+		Username        string `json:"username"`
+		Role            string `json:"role"`
+		CanPush         bool   `json:"can_push"`
+		CanMerge        bool   `json:"can_merge"`
+		CanManageIssues bool   `json:"can_manage_issues"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&collabs); err != nil {
 		t.Fatal(err)
@@ -1410,6 +1465,9 @@ func TestCollaboratorWriteAccessLifecycle(t *testing.T) {
 	resp.Body.Close()
 	if len(collabs) == 0 || collabs[0].Username != "bob" || collabs[0].Role != "write" {
 		t.Fatalf("unexpected collaborators response: %+v", collabs)
+	}
+	if !collabs[0].CanPush || !collabs[0].CanMerge || !collabs[0].CanManageIssues {
+		t.Fatalf("expected write collaborator permissions, got %+v", collabs[0])
 	}
 
 	// Bob can now create PR.
@@ -1492,7 +1550,7 @@ func TestUpdatePRRejectsNonOpenState(t *testing.T) {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
-	if errResp.Error != "pull request is not open" {
+	if errResp.Error != "cannot update a merged pull request" {
 		t.Fatalf("unexpected update error: %q", errResp.Error)
 	}
 
@@ -1505,15 +1563,362 @@ func TestUpdatePRRejectsNonOpenState(t *testing.T) {
 	}
 }
 
-func TestIssueLifecycleAndComments(t *testing.T) {
+func TestCollaboratorCanManageIssuesButNotSettings(t *testing.T) {
 	server, _ := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	aliceToken := registerAndGetToken(t, ts.URL, "alice")
+	bobToken := registerAndGetToken(t, ts.URL, "bob")
+
+	createRepo(t, ts.URL, aliceToken, "repo", false)
+
+	req, _ := http.NewRequest(
+		http.MethodPost,
+		ts.URL+"/api/v1/repos/alice/repo/collaborators",
+		bytes.NewBufferString(`{"username":"bob","role":"custom","can_manage_issues":true}`),
+	)
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("add issue manager collaborator: expected 201, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(
+		http.MethodPost,
+		ts.URL+"/api/v1/repos/alice/repo/issues",
+		bytes.NewBufferString(`{"title":"bug","body":"details"}`),
+	)
+	req.Header.Set("Authorization", "Bearer "+bobToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create issue as issue manager: expected 201, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(
+		http.MethodPatch,
+		ts.URL+"/api/v1/repos/alice/repo",
+		bytes.NewBufferString(`{"description":"updated by bob"}`),
+	)
+	req.Header.Set("Authorization", "Bearer "+bobToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("update repo settings as issue manager: expected 403, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestCollaboratorCanMergeWithoutPushAccess(t *testing.T) {
+	server, db := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	aliceToken := registerAndGetToken(t, ts.URL, "alice")
+	bobToken := registerAndGetToken(t, ts.URL, "bob")
+	createRepo(t, ts.URL, aliceToken, "repo", false)
+
+	repo, err := db.GetRepository(context.Background(), "alice", "repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := gotstore.Open(repo.StoragePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseBlobHash, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc ProcessOrder() int { return 1 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTreeHash, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{
+			{Name: "main.go", BlobHash: baseBlobHash},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCommitHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  baseTreeHash,
+		Author:    "alice",
+		Timestamp: 1700000000,
+		Message:   "base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	featureBlobHash, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc ProcessOrder() int { return 2 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureTreeHash, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{
+			{Name: "main.go", BlobHash: featureBlobHash},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureCommitHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  featureTreeHash,
+		Parents:   []object.Hash{baseCommitHash},
+		Author:    "alice",
+		Timestamp: 1700000100,
+		Message:   "feature",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Refs.Set("heads/main", baseCommitHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/feature", featureCommitHash); err != nil {
+		t.Fatal(err)
+	}
+
+	prNumber := createPRNumber(t, ts.URL, aliceToken, "alice", "repo", "feature", "main")
+
+	req, _ := http.NewRequest(
+		http.MethodPost,
+		ts.URL+"/api/v1/repos/alice/repo/collaborators",
+		bytes.NewBufferString(`{"username":"bob","role":"custom","can_merge":true}`),
+	)
+	req.Header.Set("Authorization", "Bearer "+aliceToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("add merge-only collaborator: expected 201, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge", ts.URL, prNumber),
+		nil,
+	)
+	req.Header.Set("Authorization", "Bearer "+bobToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("merge PR as merge-only collaborator: expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/git/alice/repo/git-receive-pack", bytes.NewReader(nil))
+	req.Header.Set("Authorization", "Bearer "+bobToken)
+	req.Header.Set("Content-Type", "application/x-git-receive-pack-request")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusForbidden {
+		t.Fatalf("git receive-pack as merge-only collaborator: expected 403, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
+func TestRepoMergePolicyUpdateAndEnforcement(t *testing.T) {
+	server, db := setupTestServer(t)
 	ts := httptest.NewServer(server)
 	defer ts.Close()
 
 	token := registerAndGetToken(t, ts.URL, "alice")
 	createRepo(t, ts.URL, token, "repo", false)
 
-	createIssueBody := `{"title":"Issue one","body":"description"}`
+	repo, err := db.GetRepository(context.Background(), "alice", "repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := gotstore.Open(repo.StoragePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseBlobHash, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc A() int { return 1 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTreeHash, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{{Name: "main.go", BlobHash: baseBlobHash}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCommitHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  baseTreeHash,
+		Author:    "alice",
+		Timestamp: 1700005000,
+		Message:   "base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureBlobHash, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc A() int { return 2 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureTreeHash, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{{Name: "main.go", BlobHash: featureBlobHash}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureCommitHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  featureTreeHash,
+		Parents:   []object.Hash{baseCommitHash},
+		Author:    "alice",
+		Timestamp: 1700005010,
+		Message:   "feature",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/main", baseCommitHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/feature", featureCommitHash); err != nil {
+		t.Fatal(err)
+	}
+
+	prNumber := createPRNumber(t, ts.URL, token, "alice", "repo", "feature", "main")
+
+	updateReq, _ := http.NewRequest(
+		http.MethodPatch,
+		ts.URL+"/api/v1/repos/alice/repo",
+		bytes.NewBufferString(`{"allowed_merge_methods":["squash"],"default_delete_source_branch":false}`),
+	)
+	updateReq.Header.Set("Authorization", "Bearer "+token)
+	updateReq.Header.Set("Content-Type", "application/json")
+	updateResp, err := http.DefaultClient.Do(updateReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updateResp.StatusCode != http.StatusOK {
+		t.Fatalf("update repo merge policy: expected 200, got %d", updateResp.StatusCode)
+	}
+	var updatedRepo struct {
+		AllowedMergeMethods       []string `json:"allowed_merge_methods"`
+		DefaultDeleteSourceBranch bool     `json:"default_delete_source_branch"`
+	}
+	if err := json.NewDecoder(updateResp.Body).Decode(&updatedRepo); err != nil {
+		t.Fatal(err)
+	}
+	updateResp.Body.Close()
+	if len(updatedRepo.AllowedMergeMethods) != 1 || updatedRepo.AllowedMergeMethods[0] != database.RepoMergeMethodSquash {
+		t.Fatalf("unexpected allowed merge methods: %+v", updatedRepo.AllowedMergeMethods)
+	}
+	if updatedRepo.DefaultDeleteSourceBranch {
+		t.Fatal("expected default_delete_source_branch=false")
+	}
+
+	storedRepo, err := db.GetRepository(context.Background(), "alice", "repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(storedRepo.AllowedMergeMethods) != 1 || storedRepo.AllowedMergeMethods[0] != database.RepoMergeMethodSquash {
+		t.Fatalf("stored allowed merge methods = %+v, want squash", storedRepo.AllowedMergeMethods)
+	}
+	if storedRepo.DeleteSourceBranchOnMerge == nil || *storedRepo.DeleteSourceBranchOnMerge {
+		t.Fatalf("stored delete_source_branch_on_merge = %+v, want false", storedRepo.DeleteSourceBranchOnMerge)
+	}
+
+	emptyPolicyReq, _ := http.NewRequest(
+		http.MethodPatch,
+		ts.URL+"/api/v1/repos/alice/repo",
+		bytes.NewBufferString(`{"allowed_merge_methods":[]}`),
+	)
+	emptyPolicyReq.Header.Set("Authorization", "Bearer "+token)
+	emptyPolicyReq.Header.Set("Content-Type", "application/json")
+	emptyPolicyResp, err := http.DefaultClient.Do(emptyPolicyReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if emptyPolicyResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("empty allowed merge methods should be rejected, got %d", emptyPolicyResp.StatusCode)
+	}
+	emptyPolicyResp.Body.Close()
+
+	structuralMergeReq, _ := http.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge", ts.URL, prNumber),
+		nil,
+	)
+	structuralMergeReq.Header.Set("Authorization", "Bearer "+token)
+	structuralMergeResp, err := http.DefaultClient.Do(structuralMergeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if structuralMergeResp.StatusCode != http.StatusForbidden {
+		t.Fatalf("structural merge should be forbidden, got %d", structuralMergeResp.StatusCode)
+	}
+	var structuralMergeErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(structuralMergeResp.Body).Decode(&structuralMergeErr); err != nil {
+		t.Fatal(err)
+	}
+	structuralMergeResp.Body.Close()
+	if structuralMergeErr.Error != "merge method is not allowed for this repository" {
+		t.Fatalf("unexpected structural merge error: %q", structuralMergeErr.Error)
+	}
+
+	squashMergeReq, _ := http.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge", ts.URL, prNumber),
+		bytes.NewBufferString(`{"merge_method":"squash"}`),
+	)
+	squashMergeReq.Header.Set("Authorization", "Bearer "+token)
+	squashMergeReq.Header.Set("Content-Type", "application/json")
+	squashMergeResp, err := http.DefaultClient.Do(squashMergeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if squashMergeResp.StatusCode != http.StatusOK {
+		t.Fatalf("squash merge should succeed, got %d", squashMergeResp.StatusCode)
+	}
+	var squashMergeBody struct {
+		SourceBranchDeleted bool `json:"source_branch_deleted"`
+	}
+	if err := json.NewDecoder(squashMergeResp.Body).Decode(&squashMergeBody); err != nil {
+		t.Fatal(err)
+	}
+	squashMergeResp.Body.Close()
+	if squashMergeBody.SourceBranchDeleted {
+		t.Fatal("expected repo default delete_source_branch_on_merge=false to keep source branch")
+	}
+}
+
+func TestIssueLifecycleAndComments(t *testing.T) {
+	server, _ := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	token := registerAndGetToken(t, ts.URL, "alice")
+	_ = registerAndGetToken(t, ts.URL, "bob")
+	createRepo(t, ts.URL, token, "repo", false)
+
+	createIssueBody := `{"title":"Issue one","body":"description","labels":["triage"],"assignees":["bob"]}`
 	req, _ := http.NewRequest("POST", ts.URL+"/api/v1/repos/alice/repo/issues", bytes.NewBufferString(createIssueBody))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -1525,9 +1930,11 @@ func TestIssueLifecycleAndComments(t *testing.T) {
 		t.Fatalf("create issue: expected 201, got %d", resp.StatusCode)
 	}
 	var issue struct {
-		Number int    `json:"number"`
-		Title  string `json:"title"`
-		State  string `json:"state"`
+		Number    int                    `json:"number"`
+		Title     string                 `json:"title"`
+		State     string                 `json:"state"`
+		Labels    []models.IssueLabel    `json:"labels"`
+		Assignees []models.IssueAssignee `json:"assignees"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&issue); err != nil {
 		t.Fatal(err)
@@ -1535,6 +1942,12 @@ func TestIssueLifecycleAndComments(t *testing.T) {
 	resp.Body.Close()
 	if issue.Number == 0 || issue.Title != "Issue one" || issue.State != "open" {
 		t.Fatalf("unexpected created issue: %+v", issue)
+	}
+	if len(issue.Labels) != 1 || issue.Labels[0].Name != "triage" {
+		t.Fatalf("unexpected created issue labels: %+v", issue.Labels)
+	}
+	if len(issue.Assignees) != 1 || issue.Assignees[0].Username != "bob" {
+		t.Fatalf("unexpected created issue assignees: %+v", issue.Assignees)
 	}
 
 	resp, err = http.Get(ts.URL + "/api/v1/repos/alice/repo/issues?state=open")
@@ -1545,7 +1958,9 @@ func TestIssueLifecycleAndComments(t *testing.T) {
 		t.Fatalf("list issues: expected 200, got %d", resp.StatusCode)
 	}
 	var issues []struct {
-		Number int `json:"number"`
+		Number    int                    `json:"number"`
+		Labels    []models.IssueLabel    `json:"labels"`
+		Assignees []models.IssueAssignee `json:"assignees"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&issues); err != nil {
 		t.Fatal(err)
@@ -1553,6 +1968,12 @@ func TestIssueLifecycleAndComments(t *testing.T) {
 	resp.Body.Close()
 	if len(issues) != 1 || issues[0].Number != issue.Number {
 		t.Fatalf("unexpected issues list: %+v", issues)
+	}
+	if len(issues[0].Labels) != 1 || issues[0].Labels[0].Name != "triage" {
+		t.Fatalf("unexpected listed issue labels: %+v", issues[0].Labels)
+	}
+	if len(issues[0].Assignees) != 1 || issues[0].Assignees[0].Username != "bob" {
+		t.Fatalf("unexpected listed issue assignees: %+v", issues[0].Assignees)
 	}
 
 	resp, err = http.Get(fmt.Sprintf("%s/api/v1/repos/alice/repo/issues/%d", ts.URL, issue.Number))
@@ -1564,7 +1985,7 @@ func TestIssueLifecycleAndComments(t *testing.T) {
 	}
 	resp.Body.Close()
 
-	updateBody := `{"state":"closed","title":"Issue one closed"}`
+	updateBody := `{"state":"closed","title":"Issue one closed","labels":["bug","frontend"],"assignees":["bob"]}`
 	req, _ = http.NewRequest("PATCH", fmt.Sprintf("%s/api/v1/repos/alice/repo/issues/%d", ts.URL, issue.Number), bytes.NewBufferString(updateBody))
 	req.Header.Set("Authorization", "Bearer "+token)
 	req.Header.Set("Content-Type", "application/json")
@@ -1576,8 +1997,10 @@ func TestIssueLifecycleAndComments(t *testing.T) {
 		t.Fatalf("update issue: expected 200, got %d", resp.StatusCode)
 	}
 	var updated struct {
-		State string `json:"state"`
-		Title string `json:"title"`
+		State     string                 `json:"state"`
+		Title     string                 `json:"title"`
+		Labels    []models.IssueLabel    `json:"labels"`
+		Assignees []models.IssueAssignee `json:"assignees"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&updated); err != nil {
 		t.Fatal(err)
@@ -1585,6 +2008,28 @@ func TestIssueLifecycleAndComments(t *testing.T) {
 	resp.Body.Close()
 	if updated.State != "closed" || updated.Title != "Issue one closed" {
 		t.Fatalf("unexpected updated issue: %+v", updated)
+	}
+	if len(updated.Labels) != 2 || updated.Labels[0].Name != "bug" || updated.Labels[1].Name != "frontend" {
+		t.Fatalf("unexpected updated labels: %+v", updated.Labels)
+	}
+	if len(updated.Assignees) != 1 || updated.Assignees[0].Username != "bob" {
+		t.Fatalf("unexpected updated assignees: %+v", updated.Assignees)
+	}
+
+	resp, err = http.Get(fmt.Sprintf("%s/api/v1/repos/alice/repo/issues/%d", ts.URL, issue.Number))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("get updated issue: expected 200, got %d", resp.StatusCode)
+	}
+	var fetched models.Issue
+	if err := json.NewDecoder(resp.Body).Decode(&fetched); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(fetched.Labels) != 2 || fetched.Labels[0].Name != "bug" || fetched.Assignees[0].Username != "bob" {
+		t.Fatalf("unexpected fetched issue metadata: %+v", fetched)
 	}
 
 	commentBody := `{"body":"first comment"}`
@@ -2376,14 +2821,17 @@ func TestGitReceivePackPersistsEntityListHash(t *testing.T) {
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("list tree: expected 200, got %d", resp.StatusCode)
 	}
-	var entries []struct {
-		Name           string `json:"name"`
-		EntityListHash string `json:"entity_list_hash"`
+	var treeResp struct {
+		Entries []struct {
+			Name           string `json:"name"`
+			EntityListHash string `json:"entity_list_hash"`
+		} `json:"entries"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&entries); err != nil {
+	if err := json.NewDecoder(resp.Body).Decode(&treeResp); err != nil {
 		t.Fatal(err)
 	}
 	resp.Body.Close()
+	entries := treeResp.Entries
 	if len(entries) != 1 || entries[0].Name != "main.go" {
 		t.Fatalf("expected single main.go entry, got %+v", entries)
 	}
@@ -3588,6 +4036,72 @@ func TestMergeGatePassesAfterRequiredCheckSucceeds(t *testing.T) {
 	}
 }
 
+func TestProtectedTagRulesAPIAndValidator(t *testing.T) {
+	server, db := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	token := registerAndGetToken(t, ts.URL, "alice")
+	createRepo(t, ts.URL, token, "repo", false)
+
+	ruleBody := `{
+		"enabled": true,
+		"allow_update": true,
+		"allow_delete": false
+	}`
+	req, _ := http.NewRequest("PUT", ts.URL+"/api/v1/repos/alice/repo/protected-tags/v*", bytes.NewBufferString(ruleBody))
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set protected tag rule: expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	repo, err := db.GetRepository(context.Background(), "alice", "repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	req, _ = http.NewRequest("GET", ts.URL+"/api/v1/repos/alice/repo/protected-tags", nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list protected tag rules: expected 200, got %d", resp.StatusCode)
+	}
+	var list []models.ProtectedTagRule
+	if err := json.NewDecoder(resp.Body).Decode(&list); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(list) != 1 || list[0].Pattern != "v*" {
+		t.Fatalf("unexpected protected tag rules: %+v", list)
+	}
+
+	if err := server.ValidateProtectedRefUpdateForTest(context.Background(), repo.ID, "tags/v1.0", object.Hash("old"), object.Hash("new")); err != nil {
+		t.Fatalf("expected allowed protected tag update, got %v", err)
+	}
+	if err := server.ValidateProtectedRefUpdateForTest(context.Background(), repo.ID, "tags/v1.0", object.Hash("old"), ""); err == nil {
+		t.Fatal("expected protected tag delete to be rejected")
+	}
+
+	req, _ = http.NewRequest("DELETE", ts.URL+"/api/v1/repos/alice/repo/protected-tags/v*", nil)
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete protected tag rule: expected 204, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+}
+
 func TestPRMergeGateEndpoint(t *testing.T) {
 	server, _ := setupTestServer(t)
 	ts := httptest.NewServer(server)
@@ -3830,6 +4344,392 @@ func TestMergeGateRequiresEntityOwnerApproval(t *testing.T) {
 	resp.Body.Close()
 	if !allowedGate.Allowed {
 		t.Fatalf("expected merge gate to allow after owner approval, got %+v", allowedGate)
+	}
+}
+
+func TestMergeGateRequiresOrgTeamOwnerApproval(t *testing.T) {
+	server, db := setupTestServerWithOptions(t, api.ServerOptions{
+		EnableOrganizations: true,
+	})
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	ownerToken, ownerID := registerAndGetUserIDAndToken(t, ts.URL, "alice")
+	reviewerToken := registerAndGetToken(t, ts.URL, "bob")
+
+	org := &models.Org{Name: "acme", DisplayName: "Acme"}
+	if err := db.CreateOrg(context.Background(), org); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddOrgMember(context.Background(), &models.OrgMember{
+		OrgID:  org.ID,
+		UserID: ownerID,
+		Role:   "owner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	member, err := db.GetUserByUsername(context.Background(), "bob")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddOrgMember(context.Background(), &models.OrgMember{
+		OrgID:  org.ID,
+		UserID: member.ID,
+		Role:   "member",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	team := &models.OrgTeam{OrgID: org.ID, Slug: "platform", Name: "Platform"}
+	if err := db.CreateOrgTeam(context.Background(), team); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddOrgTeamMember(context.Background(), team.ID, member.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	repoStorage := filepath.Join(t.TempDir(), "repo")
+	repo := &models.Repository{
+		OwnerOrgID:    &org.ID,
+		Name:          "repo",
+		Description:   "org repo",
+		DefaultBranch: "main",
+		IsPrivate:     true,
+		StoragePath:   repoStorage,
+	}
+	if err := db.CreateRepository(context.Background(), repo); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddCollaborator(context.Background(), &models.Collaborator{
+		RepoID:            repo.ID,
+		UserID:            ownerID,
+		Role:              models.CollaboratorRoleAdmin,
+		CanPush:           true,
+		CanMerge:          true,
+		CanManageIssues:   true,
+		CanManageSettings: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddRepoTeamAccess(context.Background(), &models.RepoTeamAccess{
+		RepoID:  repo.ID,
+		TeamID:  team.ID,
+		Role:    models.CollaboratorRoleWrite,
+		CanPush: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	store, err := gotstore.Open(repoStorage)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ownersBlob, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("func:ProcessOrder @team/platform\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseBlob, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc ProcessOrder() int { return 1 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTree, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{
+			{Name: ".graftowners", BlobHash: ownersBlob},
+			{Name: "main.go", BlobHash: baseBlob},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCommit, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  baseTree,
+		Author:    "alice",
+		Timestamp: 1700001000,
+		Message:   "base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureBlob, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc ProcessOrder() int { return 2 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureTree, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{
+			{Name: ".graftowners", BlobHash: ownersBlob},
+			{Name: "main.go", BlobHash: featureBlob},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureCommit, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  featureTree,
+		Parents:   []object.Hash{baseCommit},
+		Author:    "alice",
+		Timestamp: 1700001100,
+		Message:   "feature",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/main", baseCommit); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/feature", featureCommit); err != nil {
+		t.Fatal(err)
+	}
+
+	pr := &models.PullRequest{
+		RepoID:       repo.ID,
+		Title:        "process order",
+		State:        models.PullRequestStateOpen,
+		AuthorID:     ownerID,
+		SourceBranch: "feature",
+		TargetBranch: "main",
+	}
+	if err := db.CreatePullRequest(context.Background(), pr); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := authJSONRequest(t, http.MethodPut, ts.URL+"/api/v1/repos/acme/repo/branch-protection/main", ownerToken, `{
+		"enabled": true,
+		"require_approvals": false,
+		"require_status_checks": false,
+		"require_entity_owner_approval": true
+	}`)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set branch protection: expected 200, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/repos/acme/repo/pulls/%d/merge-gate", ts.URL, pr.Number), nil)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("merge gate endpoint: expected 200, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	var blockedGate struct {
+		Allowed              bool     `json:"allowed"`
+		Reasons              []string `json:"reasons"`
+		EntityOwnerApprovals []struct {
+			RequiredOwners  []string `json:"required_owners"`
+			ApprovedBy      []string `json:"approved_by"`
+			MissingOwners   []string `json:"missing_owners"`
+			UnresolvedTeams []string `json:"unresolved_teams"`
+			Satisfied       bool     `json:"satisfied"`
+		} `json:"entity_owner_approvals"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&blockedGate); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if blockedGate.Allowed {
+		t.Fatal("expected merge gate to block before org-team approval")
+	}
+	if len(blockedGate.EntityOwnerApprovals) != 1 {
+		t.Fatalf("expected one owner approval gate, got %+v", blockedGate.EntityOwnerApprovals)
+	}
+	if !strings.Contains(strings.Join(blockedGate.EntityOwnerApprovals[0].RequiredOwners, " "), "bob") {
+		t.Fatalf("expected required owners to include bob, got %+v", blockedGate.EntityOwnerApprovals[0].RequiredOwners)
+	}
+
+	resp = authJSONRequest(t, http.MethodPost, fmt.Sprintf("%s/api/v1/repos/acme/repo/pulls/%d/reviews", ts.URL, pr.Number), reviewerToken, `{
+		"state": "approved",
+		"body": "team approved"
+	}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create review: expected 201, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/repos/acme/repo/pulls/%d/merge-gate", ts.URL, pr.Number), nil)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("merge gate endpoint after approval: expected 200, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	var allowedGate struct {
+		Allowed              bool     `json:"allowed"`
+		Reasons              []string `json:"reasons"`
+		EntityOwnerApprovals []struct {
+			ApprovedBy []string `json:"approved_by"`
+			Satisfied  bool     `json:"satisfied"`
+		} `json:"entity_owner_approvals"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&allowedGate); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !allowedGate.Allowed {
+		t.Fatalf("expected merge gate to allow after org-team approval, got %+v", allowedGate.Reasons)
+	}
+	if len(allowedGate.EntityOwnerApprovals) != 1 || !allowedGate.EntityOwnerApprovals[0].Satisfied {
+		t.Fatalf("expected satisfied owner approval gate after review, got %+v", allowedGate.EntityOwnerApprovals)
+	}
+}
+
+func TestDismissReviewUnblocksMergeGate(t *testing.T) {
+	server, _ := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	ownerToken := registerAndGetToken(t, ts.URL, "alice")
+	reviewerToken := registerAndGetToken(t, ts.URL, "bob")
+	approverToken := registerAndGetToken(t, ts.URL, "carol")
+	createRepo(t, ts.URL, ownerToken, "repo", false)
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/repos/alice/repo/collaborators", bytes.NewBufferString(`{"username":"bob","role":"write"}`))
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("add collaborator: expected 201, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/api/v1/repos/alice/repo/collaborators", bytes.NewBufferString(`{"username":"carol","role":"write"}`))
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("add approver collaborator: expected 201, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	prNumber := createPRNumber(t, ts.URL, ownerToken, "alice", "repo", "feature", "main")
+
+	ruleBody := `{
+		"enabled": true,
+		"require_approvals": true,
+		"required_approvals": 1,
+		"require_status_checks": false
+	}`
+	req, _ = http.NewRequest(http.MethodPut, ts.URL+"/api/v1/repos/alice/repo/branch-protection/main", bytes.NewBufferString(ruleBody))
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("set branch protection: expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	approvalBody := `{"state":"approved","body":"looks good"}`
+	req, _ = http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/reviews", ts.URL, prNumber), bytes.NewBufferString(approvalBody))
+	req.Header.Set("Authorization", "Bearer "+approverToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create approval review: expected 201, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	reviewBody := `{"state":"changes_requested","body":"needs work"}`
+	req, _ = http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/reviews", ts.URL, prNumber), bytes.NewBufferString(reviewBody))
+	req.Header.Set("Authorization", "Bearer "+reviewerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create blocking review: expected 201, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge-gate", ts.URL, prNumber), nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("merge gate before dismissal: expected 200, got %d", resp.StatusCode)
+	}
+	var blockedGate struct {
+		Allowed bool     `json:"allowed"`
+		Reasons []string `json:"reasons"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&blockedGate); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if blockedGate.Allowed || !strings.Contains(strings.Join(blockedGate.Reasons, " "), "changes requested review") {
+		t.Fatalf("expected changes requested review to block merge, got %+v", blockedGate)
+	}
+
+	req, _ = http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/reviews", ts.URL, prNumber), nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list reviews: expected 200, got %d", resp.StatusCode)
+	}
+	var reviews []struct {
+		ID       int64 `json:"id"`
+		AuthorID int64 `json:"author_id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&reviews); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	var reviewID int64
+	for _, review := range reviews {
+		if review.AuthorID == 2 {
+			reviewID = review.ID
+			break
+		}
+	}
+	if reviewID == 0 {
+		t.Fatalf("expected blocking review row, got %+v", reviews)
+	}
+
+	dismissBody := `{"reason":"feedback addressed"}`
+	req, _ = http.NewRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/reviews/%d/dismiss", ts.URL, prNumber, reviewID), bytes.NewBufferString(dismissBody))
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("dismiss review: expected 200, got %d", resp.StatusCode)
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodGet, fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge-gate", ts.URL, prNumber), nil)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("merge gate after dismissal: expected 200, got %d", resp.StatusCode)
+	}
+	var allowedGate struct {
+		Allowed bool     `json:"allowed"`
+		Reasons []string `json:"reasons"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&allowedGate); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if !allowedGate.Allowed {
+		t.Fatalf("expected dismissed review to unblock merge gate, got %+v", allowedGate)
 	}
 }
 
@@ -4447,6 +5347,306 @@ func TestMergeProducesEntityEnrichedTree(t *testing.T) {
 	}
 }
 
+func TestDraftPRLifecycleAndMergeGate(t *testing.T) {
+	server, _ := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	token := registerAndGetToken(t, ts.URL, "alice")
+	createRepo(t, ts.URL, token, "repo", false)
+
+	createReq, _ := http.NewRequest(
+		http.MethodPost,
+		ts.URL+"/api/v1/repos/alice/repo/pulls",
+		bytes.NewBufferString(`{"title":"draft pr","source_branch":"feature","target_branch":"main","draft":true}`),
+	)
+	createReq.Header.Set("Authorization", "Bearer "+token)
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create draft PR: expected 201, got %d", createResp.StatusCode)
+	}
+	var createdPR struct {
+		Number  int  `json:"number"`
+		IsDraft bool `json:"is_draft"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&createdPR); err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createdPR.Number == 0 {
+		t.Fatal("expected created draft PR number")
+	}
+	if !createdPR.IsDraft {
+		t.Fatal("expected created PR to be marked as draft")
+	}
+
+	gateResp, err := http.Get(fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge-gate", ts.URL, createdPR.Number))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gateResp.StatusCode != http.StatusOK {
+		t.Fatalf("draft merge gate: expected 200, got %d", gateResp.StatusCode)
+	}
+	var gate struct {
+		Allowed bool     `json:"allowed"`
+		Reasons []string `json:"reasons"`
+	}
+	if err := json.NewDecoder(gateResp.Body).Decode(&gate); err != nil {
+		t.Fatal(err)
+	}
+	gateResp.Body.Close()
+	if gate.Allowed {
+		t.Fatal("expected draft PR to be blocked by merge gate")
+	}
+	if len(gate.Reasons) != 1 || gate.Reasons[0] != "pull request is still a draft" {
+		t.Fatalf("unexpected draft merge gate reasons: %+v", gate.Reasons)
+	}
+
+	mergeReq, _ := http.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge", ts.URL, createdPR.Number),
+		nil,
+	)
+	mergeReq.Header.Set("Authorization", "Bearer "+token)
+	mergeResp, err := http.DefaultClient.Do(mergeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mergeResp.StatusCode != http.StatusConflict {
+		t.Fatalf("merge draft PR: expected 409, got %d", mergeResp.StatusCode)
+	}
+	var mergeErr struct {
+		Error string `json:"error"`
+	}
+	if err := json.NewDecoder(mergeResp.Body).Decode(&mergeErr); err != nil {
+		t.Fatal(err)
+	}
+	mergeResp.Body.Close()
+	if mergeErr.Error != "pull request is a draft" {
+		t.Fatalf("unexpected merge error for draft PR: %q", mergeErr.Error)
+	}
+
+	updateReq, _ := http.NewRequest(
+		http.MethodPatch,
+		fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d", ts.URL, createdPR.Number),
+		bytes.NewBufferString(`{"draft":false}`),
+	)
+	updateReq.Header.Set("Authorization", "Bearer "+token)
+	updateReq.Header.Set("Content-Type", "application/json")
+	updateResp, err := http.DefaultClient.Do(updateReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if updateResp.StatusCode != http.StatusOK {
+		t.Fatalf("undraft PR: expected 200, got %d", updateResp.StatusCode)
+	}
+	var updatedPR struct {
+		IsDraft bool `json:"is_draft"`
+	}
+	if err := json.NewDecoder(updateResp.Body).Decode(&updatedPR); err != nil {
+		t.Fatal(err)
+	}
+	updateResp.Body.Close()
+	if updatedPR.IsDraft {
+		t.Fatal("expected PR to no longer be draft after update")
+	}
+
+	gateResp, err = http.Get(fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge-gate", ts.URL, createdPR.Number))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gateResp.StatusCode != http.StatusOK {
+		t.Fatalf("merge gate after undraft: expected 200, got %d", gateResp.StatusCode)
+	}
+	if err := json.NewDecoder(gateResp.Body).Decode(&gate); err != nil {
+		t.Fatal(err)
+	}
+	gateResp.Body.Close()
+	if !gate.Allowed {
+		t.Fatalf("expected merge gate to allow undrafted PR without protection rules, got %+v", gate)
+	}
+}
+
+func TestMergeEndpointSupportsSquashAndDeletesSourceBranch(t *testing.T) {
+	server, db := setupTestServer(t)
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	token := registerAndGetToken(t, ts.URL, "alice")
+	createRepo(t, ts.URL, token, "repo", false)
+
+	repo, err := db.GetRepository(context.Background(), "alice", "repo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := gotstore.Open(repo.StoragePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	baseBlobHash, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc ProcessOrder() int { return 1 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseTreeHash, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{
+			{Name: "main.go", BlobHash: baseBlobHash},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	baseCommitHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  baseTreeHash,
+		Author:    "alice",
+		Timestamp: 1700000000,
+		Message:   "base",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	featureBlobHash, err := store.Objects.WriteBlob(&object.Blob{Data: []byte("package main\n\nfunc ProcessOrder() int { return 2 }\n")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureTreeHash, err := store.Objects.WriteTree(&object.TreeObj{
+		Entries: []object.TreeEntry{
+			{Name: "main.go", BlobHash: featureBlobHash},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	featureCommitHash, err := store.Objects.WriteCommit(&object.CommitObj{
+		TreeHash:  featureTreeHash,
+		Parents:   []object.Hash{baseCommitHash},
+		Author:    "alice",
+		Timestamp: 1700000100,
+		Message:   "feature",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.Refs.Set("heads/main", baseCommitHash); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Refs.Set("heads/feature", featureCommitHash); err != nil {
+		t.Fatal(err)
+	}
+
+	createReq, _ := http.NewRequest(
+		http.MethodPost,
+		ts.URL+"/api/v1/repos/alice/repo/pulls",
+		bytes.NewBufferString(`{"title":"merge","source_branch":"feature","target_branch":"main"}`),
+	)
+	createReq.Header.Set("Authorization", "Bearer "+token)
+	createReq.Header.Set("Content-Type", "application/json")
+	createResp, err := http.DefaultClient.Do(createReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if createResp.StatusCode != http.StatusCreated {
+		t.Fatalf("create PR: expected 201, got %d", createResp.StatusCode)
+	}
+	var createdPR struct {
+		Number int `json:"number"`
+	}
+	if err := json.NewDecoder(createResp.Body).Decode(&createdPR); err != nil {
+		t.Fatal(err)
+	}
+	createResp.Body.Close()
+	if createdPR.Number == 0 {
+		t.Fatal("expected created PR number")
+	}
+
+	mergeReq, _ := http.NewRequest(
+		http.MethodPost,
+		fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d/merge", ts.URL, createdPR.Number),
+		bytes.NewBufferString(`{"merge_method":"squash","delete_source_branch":true}`),
+	)
+	mergeReq.Header.Set("Authorization", "Bearer "+token)
+	mergeReq.Header.Set("Content-Type", "application/json")
+	mergeResp, err := http.DefaultClient.Do(mergeReq)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if mergeResp.StatusCode != http.StatusOK {
+		t.Fatalf("squash merge PR: expected 200, got %d", mergeResp.StatusCode)
+	}
+	var mergeBody struct {
+		MergeCommit         string `json:"merge_commit"`
+		MergeMethod         string `json:"merge_method"`
+		SourceBranchDeleted bool   `json:"source_branch_deleted"`
+	}
+	if err := json.NewDecoder(mergeResp.Body).Decode(&mergeBody); err != nil {
+		t.Fatal(err)
+	}
+	mergeResp.Body.Close()
+	if mergeBody.MergeCommit == "" {
+		t.Fatal("expected merge commit hash in response")
+	}
+	if mergeBody.MergeMethod != service.MergeMethodSquash {
+		t.Fatalf("expected squash merge method in response, got %q", mergeBody.MergeMethod)
+	}
+	if !mergeBody.SourceBranchDeleted {
+		t.Fatal("expected source branch deletion to be reported")
+	}
+
+	mergedHead, err := store.Refs.Get("heads/main")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(mergedHead) != mergeBody.MergeCommit {
+		t.Fatalf("expected merge response hash %q to match main head %q", mergeBody.MergeCommit, mergedHead)
+	}
+	if _, err := store.Refs.Get("heads/feature"); err == nil {
+		t.Fatal("expected source branch to be deleted after squash merge")
+	}
+
+	mergedCommit, err := store.Objects.ReadCommit(mergedHead)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mergedCommit.Parents) != 1 {
+		t.Fatalf("expected squash merge commit to have one parent, got %d", len(mergedCommit.Parents))
+	}
+	if mergedCommit.Parents[0] != baseCommitHash {
+		t.Fatalf("expected squash merge parent %s, got %s", baseCommitHash, mergedCommit.Parents[0])
+	}
+
+	prResp, err := http.Get(fmt.Sprintf("%s/api/v1/repos/alice/repo/pulls/%d", ts.URL, createdPR.Number))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if prResp.StatusCode != http.StatusOK {
+		t.Fatalf("get merged PR: expected 200, got %d", prResp.StatusCode)
+	}
+	var mergedPR struct {
+		State       string `json:"state"`
+		IsDraft     bool   `json:"is_draft"`
+		MergeMethod string `json:"merge_method"`
+	}
+	if err := json.NewDecoder(prResp.Body).Decode(&mergedPR); err != nil {
+		t.Fatal(err)
+	}
+	prResp.Body.Close()
+	if mergedPR.State != models.PullRequestStateMerged {
+		t.Fatalf("expected merged PR state, got %q", mergedPR.State)
+	}
+	if mergedPR.IsDraft {
+		t.Fatal("expected merged PR to not remain draft")
+	}
+	if mergedPR.MergeMethod != service.MergeMethodSquash {
+		t.Fatalf("expected persisted squash merge method, got %q", mergedPR.MergeMethod)
+	}
+}
+
 func TestWebhookPingRetriesAndRedelivery(t *testing.T) {
 	server, _ := setupTestServer(t)
 	ts := httptest.NewServer(server)
@@ -4527,7 +5727,9 @@ func TestWebhookPingRetriesAndRedelivery(t *testing.T) {
 		t.Fatalf("expected 3 delivery attempts, got %d", atomic.LoadInt32(&recvCount))
 	}
 
-	resp, err = http.Get(fmt.Sprintf("%s/api/v1/repos/alice/repo/webhooks/%d/deliveries", ts.URL, hook.ID))
+	reqListDel, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/v1/repos/alice/repo/webhooks/%d/deliveries", ts.URL, hook.ID), nil)
+	reqListDel.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(reqListDel)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -4582,7 +5784,9 @@ func TestWebhookPingRetriesAndRedelivery(t *testing.T) {
 		t.Fatalf("unexpected redelivery response: %+v", redelivery)
 	}
 
-	resp, err = http.Get(fmt.Sprintf("%s/api/v1/repos/alice/repo/webhooks/%d/deliveries", ts.URL, hook.ID))
+	reqListDel2, _ := http.NewRequest("GET", fmt.Sprintf("%s/api/v1/repos/alice/repo/webhooks/%d/deliveries", ts.URL, hook.ID), nil)
+	reqListDel2.Header.Set("Authorization", "Bearer "+token)
+	resp, err = http.DefaultClient.Do(reqListDel2)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -5211,6 +6415,36 @@ func registerAndGetToken(t *testing.T, baseURL, username string) string {
 	return regResp.Token
 }
 
+func authJSONRequest(t *testing.T, method, url, token, body string) *http.Response {
+	t.Helper()
+	var payload io.Reader
+	if body != "" {
+		payload = bytes.NewBufferString(body)
+	}
+	req, _ := http.NewRequest(method, url, payload)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return resp
+}
+
+func readResponseBody(t *testing.T, resp *http.Response) string {
+	t.Helper()
+	body, err := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return strings.TrimSpace(string(body))
+}
+
 func mintSSHBootstrapTokenForTest(t *testing.T, baseURL, authToken string, ttlSeconds int) string {
 	t.Helper()
 	reqBody := fmt.Sprintf(`{"ttl_seconds":%d}`, ttlSeconds)
@@ -5291,7 +6525,8 @@ func newTestSSHSigner(t *testing.T) (ssh.Signer, string, string) {
 		t.Fatal(err)
 	}
 	pubText := string(ssh.MarshalAuthorizedKey(signer.PublicKey()))
-	fingerprint := fmt.Sprintf("%x", md5.Sum(signer.PublicKey().Marshal()))
+	hash := sha256.Sum256(signer.PublicKey().Marshal())
+	fingerprint := "SHA256:" + base64.RawStdEncoding.EncodeToString(hash[:])
 	return signer, pubText, fingerprint
 }
 
@@ -5307,6 +6542,173 @@ func signTestCommit(t *testing.T, signer ssh.Signer, commit *object.CommitObj) s
 	pubB64 := base64.StdEncoding.EncodeToString(signer.PublicKey().Marshal())
 	sigB64 := base64.StdEncoding.EncodeToString(sig.Blob)
 	return fmt.Sprintf("sshsig-v1:%s:%s:%s", sig.Format, pubB64, sigB64)
+}
+
+func TestOrgTeamsLifecycle(t *testing.T) {
+	server, _ := setupTestServerWithOptions(t, api.ServerOptions{
+		EnableOrganizations: true,
+	})
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	ownerToken := registerAndGetToken(t, ts.URL, "orgowner")
+	memberToken := registerAndGetToken(t, ts.URL, "orgmember")
+
+	resp := authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/orgs", ownerToken, `{"name":"acme","display_name":"Acme"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create org: expected 201, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	resp = authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/orgs/acme/members", ownerToken, `{"username":"orgmember","role":"member"}`)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("add org member: expected 204, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	resp = authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/orgs/acme/teams", ownerToken, `{"name":"Platform","description":"Owns releases"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create team: expected 201, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	resp = authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/orgs/acme/teams/platform/members", ownerToken, `{"username":"orgmember"}`)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("add team member: expected 204, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/orgs/acme/teams", nil)
+	req.Header.Set("Authorization", "Bearer "+memberToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list teams as org member: expected 200, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	var teams []struct {
+		Slug    string `json:"slug"`
+		Members []struct {
+			Username string `json:"username"`
+		} `json:"members"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&teams); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(teams) != 1 || teams[0].Slug != "platform" || len(teams[0].Members) != 1 || teams[0].Members[0].Username != "orgmember" {
+		t.Fatalf("unexpected teams payload: %+v", teams)
+	}
+
+	resp = authJSONRequest(t, http.MethodDelete, ts.URL+"/api/v1/orgs/acme/teams/platform/members/orgmember", ownerToken, "")
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("remove team member: expected 204, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	resp = authJSONRequest(t, http.MethodDelete, ts.URL+"/api/v1/orgs/acme/teams/platform", ownerToken, "")
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("delete team: expected 204, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+}
+
+func TestRepoTeamAccessEndpoints(t *testing.T) {
+	server, db := setupTestServerWithOptions(t, api.ServerOptions{
+		EnableOrganizations: true,
+	})
+	ts := httptest.NewServer(server)
+	defer ts.Close()
+
+	ownerToken, ownerID := registerAndGetUserIDAndToken(t, ts.URL, "repoowner")
+	memberToken := registerAndGetToken(t, ts.URL, "repomember")
+
+	org := &models.Org{Name: "forge", DisplayName: "Forge"}
+	if err := db.CreateOrg(context.Background(), org); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.AddOrgMember(context.Background(), &models.OrgMember{
+		OrgID:  org.ID,
+		UserID: ownerID,
+		Role:   "owner",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	resp := authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/orgs/forge/members", ownerToken, `{"username":"repomember","role":"member"}`)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("add org member: expected 204, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	repo := &models.Repository{
+		OwnerOrgID:    &org.ID,
+		Name:          "core",
+		Description:   "core repo",
+		DefaultBranch: "main",
+		IsPrivate:     true,
+	}
+	if err := db.CreateRepository(context.Background(), repo); err != nil {
+		t.Fatal(err)
+	}
+
+	resp = authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/orgs/forge/teams", ownerToken, `{"name":"Platform"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create team: expected 201, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	resp = authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/repos/forge/core/team-access", ownerToken, `{"team":"platform","role":"admin"}`)
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("grant team access: expected 201, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/repos/forge/core/team-access", nil)
+	req.Header.Set("Authorization", "Bearer "+ownerToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("list team access: expected 200, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	var grants []struct {
+		TeamSlug          string `json:"team_slug"`
+		Role              string `json:"role"`
+		CanManageSettings bool   `json:"can_manage_settings"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&grants); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(grants) != 1 || grants[0].TeamSlug != "platform" || grants[0].Role != "admin" || !grants[0].CanManageSettings {
+		t.Fatalf("unexpected grants payload: %+v", grants)
+	}
+
+	resp = authJSONRequest(t, http.MethodPost, ts.URL+"/api/v1/orgs/forge/teams/platform/members", ownerToken, `{"username":"repomember"}`)
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("add team member: expected 204, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	req, _ = http.NewRequest(http.MethodGet, ts.URL+"/api/v1/repos/forge/core", nil)
+	req.Header.Set("Authorization", "Bearer "+memberToken)
+	resp, err = http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("team member read private repo: expected 200, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
+
+	resp = authJSONRequest(t, http.MethodDelete, ts.URL+"/api/v1/repos/forge/core/team-access/platform", ownerToken, "")
+	if resp.StatusCode != http.StatusNoContent {
+		t.Fatalf("remove team access: expected 204, got %d (%s)", resp.StatusCode, readResponseBody(t, resp))
+	}
+	resp.Body.Close()
 }
 
 func pktLineForTest(payload string) []byte {

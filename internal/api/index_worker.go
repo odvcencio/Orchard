@@ -10,6 +10,7 @@ import (
 	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/orchard/internal/jobs"
 	"github.com/odvcencio/orchard/internal/models"
+	"golang.org/x/sync/errgroup"
 )
 
 const (
@@ -41,24 +42,38 @@ func (s *Server) processIndexingJob(ctx context.Context, job *models.IndexingJob
 	if err != nil {
 		return err
 	}
-	if err := s.lineageSvc.IndexCommit(ctx, job.RepoID, store, commitHash); err != nil {
-		return err
-	}
-	return s.codeIntelSvc.EnsureCommitIndexed(ctx, job.RepoID, store, "", commitHash)
+
+	g, ctx := errgroup.WithContext(ctx)
+	g.Go(func() error { return s.lineageSvc.IndexCommit(ctx, job.RepoID, store, commitHash) })
+	g.Go(func() error { return s.codeIntelSvc.EnsureCommitIndexed(ctx, job.RepoID, store, "", commitHash) })
+	return g.Wait()
 }
 
 func (s *Server) StartBackgroundWorkers(ctx context.Context) error {
-	if !s.asyncIndex || s.indexWorker == nil {
-		return nil
+	s.startMaintenanceLoop(ctx)
+	if s.asyncIndex && s.indexWorker != nil {
+		if err := s.indexWorker.Start(ctx); err != nil {
+			_ = s.stopMaintenanceLoop(context.Background())
+			return err
+		}
 	}
-	return s.indexWorker.Start(ctx)
+	return nil
 }
 
 func (s *Server) StopBackgroundWorkers(ctx context.Context) error {
+	var stopErr error
 	if s.indexWorker == nil {
-		return nil
+		goto maintenance
 	}
-	return s.indexWorker.Stop(ctx)
+	if err := s.indexWorker.Stop(ctx); err != nil {
+		stopErr = err
+	}
+
+maintenance:
+	if err := s.stopMaintenanceLoop(ctx); err != nil && stopErr == nil {
+		stopErr = err
+	}
+	return stopErr
 }
 
 func (s *Server) StopBackgroundWorkersNow() {

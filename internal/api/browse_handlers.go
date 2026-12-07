@@ -1,13 +1,35 @@
 package api
 
 import (
+	"context"
 	"encoding/json"
-	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/odvcencio/orchard/internal/service"
 )
+
+// GET /api/v1/repos/{owner}/{repo}/tags
+func (s *Server) handleListTags(w http.ResponseWriter, r *http.Request) {
+	if _, ok := s.authorizeRepoRequest(w, r, false); !ok {
+		return
+	}
+	owner := r.PathValue("owner")
+	repo := r.PathValue("repo")
+
+	tags, err := s.browseSvc.ListTags(r.Context(), owner, repo)
+	if err != nil {
+		slog.Error("list tags", "error", err)
+		jsonError(w, "not found", http.StatusNotFound)
+		return
+	}
+	if tags == nil {
+		tags = []service.TagInfo{}
+	}
+	jsonResponse(w, http.StatusOK, tags)
+}
 
 // GET /api/v1/repos/{owner}/{repo}/branches
 func (s *Server) handleListBranches(w http.ResponseWriter, r *http.Request) {
@@ -19,7 +41,8 @@ func (s *Server) handleListBranches(w http.ResponseWriter, r *http.Request) {
 
 	branches, err := s.browseSvc.ListBranches(r.Context(), owner, repo)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusNotFound)
+		slog.Error("list branches", "error", err)
+		jsonError(w, "not found", http.StatusNotFound)
 		return
 	}
 	if branches == nil {
@@ -40,10 +63,25 @@ func (s *Server) handleListTree(w http.ResponseWriter, r *http.Request) {
 
 	entries, err := s.browseSvc.ListTree(r.Context(), owner, repo, ref, dirPath)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusNotFound)
+		slog.Error("list tree", "error", err)
+		jsonError(w, "not found", http.StatusNotFound)
 		return
 	}
-	jsonResponse(w, http.StatusOK, entries)
+
+	// Include the head commit info for the resolved ref
+	var headCommit *service.CommitInfo
+	commits, commitErr := s.browseSvc.ListCommits(r.Context(), owner, repo, ref, 1, 0)
+	if commitErr == nil && len(commits) > 0 {
+		headCommit = &commits[0]
+	}
+
+	jsonResponse(w, http.StatusOK, struct {
+		Entries    []service.TreeEntry `json:"entries"`
+		HeadCommit *service.CommitInfo `json:"head_commit,omitempty"`
+	}{
+		Entries:    entries,
+		HeadCommit: headCommit,
+	})
 }
 
 // GET /api/v1/repos/{owner}/{repo}/blob/{ref}/{path...}
@@ -58,7 +96,10 @@ func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 
 	blob, err := s.browseSvc.GetBlob(r.Context(), owner, repo, ref, filePath)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusNotFound)
+		if !strings.Contains(strings.ToLower(err.Error()), "not found") {
+			slog.Error("get blob", "error", err)
+		}
+		jsonError(w, "not found", http.StatusNotFound)
 		return
 	}
 	jsonResponse(w, http.StatusOK, blob)
@@ -84,6 +125,37 @@ func (s *Server) handleHighlightSnippet(w http.ResponseWriter, r *http.Request) 
 	jsonResponse(w, http.StatusOK, result)
 }
 
+// POST /api/v1/highlight/batch
+func (s *Server) handleHighlightBatch(w http.ResponseWriter, r *http.Request) {
+	if s.highlightSvc == nil {
+		jsonResponse(w, http.StatusOK, []service.HighlightResult{})
+		return
+	}
+
+	var req struct {
+		Items []struct {
+			Filename string `json:"filename"`
+			Source   string `json:"source"`
+		} `json:"items"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		jsonError(w, "invalid JSON body", http.StatusBadRequest)
+		return
+	}
+
+	const maxBatchSize = 20
+	if len(req.Items) > maxBatchSize {
+		jsonError(w, "batch size exceeds limit of 20", http.StatusBadRequest)
+		return
+	}
+
+	results := make([]service.HighlightResult, len(req.Items))
+	for i, item := range req.Items {
+		results[i] = s.highlightSvc.Highlight(item.Filename, []byte(item.Source))
+	}
+	jsonResponse(w, http.StatusOK, results)
+}
+
 // GET /api/v1/repos/{owner}/{repo}/commits/{ref}
 func (s *Server) handleListCommits(w http.ResponseWriter, r *http.Request) {
 	if _, ok := s.authorizeRepoRequest(w, r, false); !ok {
@@ -103,7 +175,8 @@ func (s *Server) handleListCommits(w http.ResponseWriter, r *http.Request) {
 
 	commits, err := s.browseSvc.ListCommits(r.Context(), owner, repo, ref, perPage, offset)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusNotFound)
+		slog.Error("list commits", "error", err)
+		jsonError(w, "not found", http.StatusNotFound)
 		return
 	}
 	if commits == nil {
@@ -123,10 +196,58 @@ func (s *Server) handleGetCommit(w http.ResponseWriter, r *http.Request) {
 
 	commit, err := s.browseSvc.GetCommit(r.Context(), owner, repo, hash)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusNotFound)
+		slog.Error("get commit", "error", err)
+		jsonError(w, "not found", http.StatusNotFound)
 		return
 	}
 	jsonResponse(w, http.StatusOK, commit)
+}
+
+// GET /api/v1/repos/{owner}/{repo}/grammar-status
+func (s *Server) handleGrammarStatus(w http.ResponseWriter, r *http.Request) {
+	repoModel, ok := s.authorizeRepoRequest(w, r, false)
+	if !ok {
+		return
+	}
+	owner := r.PathValue("owner")
+	repo := r.PathValue("repo")
+	regs := s.grammarRegistry.GetRegistrations(owner, repo)
+	if len(regs) == 0 {
+		ref := repoModel.DefaultBranch
+		if ref == "" {
+			ref = "main"
+		}
+		scanCtx, cancel := context.WithTimeout(r.Context(), 3*time.Minute)
+		defer cancel()
+		s.grammarRegistry.ScanRepo(scanCtx, owner, repo, ref)
+		regs = s.grammarRegistry.GetRegistrations(owner, repo)
+	}
+	if len(regs) == 0 {
+		jsonResponse(w, http.StatusNotFound, map[string]any{
+			"status":   "no_grammar",
+			"grammars": []any{},
+		})
+		return
+	}
+	primary := s.grammarRegistry.GetRegistration(owner, repo)
+	jsonResponse(w, http.StatusOK, map[string]any{
+		"owner":                primary.Owner,
+		"repo":                 primary.Repo,
+		"name":                 primary.Name,
+		"file_extensions":      primary.FileExtensions,
+		"aliases":              primary.Aliases,
+		"valid":                primary.Valid,
+		"error":                primary.Error,
+		"source_path":          primary.SourcePath,
+		"source_kind":          primary.SourceKind,
+		"highlight_path":       primary.HighlightPath,
+		"auto_generated_query": primary.AutoGeneratedQuery,
+		"repo_scoped_only":     primary.RepoScopedOnly,
+		"extends":              primary.Extends,
+		"warnings":             primary.Warnings,
+		"content_hash":         primary.ContentHash,
+		"grammars":             regs,
+	})
 }
 
 // GET /api/v1/repos/{owner}/{repo}/entities/{ref}/{path...}
@@ -141,7 +262,8 @@ func (s *Server) handleListEntities(w http.ResponseWriter, r *http.Request) {
 
 	entities, err := s.diffSvc.ExtractEntities(r.Context(), owner, repo, ref, filePath)
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusNotFound)
+		slog.Error("extract entities", "error", err)
+		jsonError(w, "not found", http.StatusNotFound)
 		return
 	}
 	jsonResponse(w, http.StatusOK, entities)
@@ -168,13 +290,7 @@ func (s *Server) handleEntityHistory(w http.ResponseWriter, r *http.Request) {
 	offset := (page - 1) * perPage
 	hits, err := s.diffSvc.EntityHistory(r.Context(), owner, repo, ref, stableID, name, bodyHash, perPage, offset)
 	if err != nil {
-		status := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "required") {
-			status = http.StatusBadRequest
-		} else if strings.Contains(err.Error(), "resolve ref") {
-			status = http.StatusNotFound
-		}
-		jsonError(w, err.Error(), status)
+		writeAppErr(w, err)
 		return
 	}
 	if hits == nil {
@@ -207,13 +323,7 @@ func (s *Server) handleEntityLog(w http.ResponseWriter, r *http.Request) {
 
 	hits, err := s.diffSvc.EntityLog(r.Context(), owner, repo, ref, path, key, limit)
 	if err != nil {
-		status := http.StatusInternalServerError
-		if strings.Contains(err.Error(), "resolve ref") {
-			status = http.StatusNotFound
-		} else if strings.Contains(err.Error(), "required") {
-			status = http.StatusBadRequest
-		}
-		jsonError(w, err.Error(), status)
+		writeAppErr(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, hits)
@@ -243,15 +353,7 @@ func (s *Server) handleEntityBlame(w http.ResponseWriter, r *http.Request) {
 
 	blame, err := s.diffSvc.EntityBlame(r.Context(), owner, repo, ref, path, key, limit)
 	if err != nil {
-		status := http.StatusInternalServerError
-		if errors.Is(err, service.ErrEntityNotFound) {
-			status = http.StatusNotFound
-		} else if strings.Contains(err.Error(), "resolve ref") {
-			status = http.StatusNotFound
-		} else if strings.Contains(err.Error(), "required") {
-			status = http.StatusBadRequest
-		}
-		jsonError(w, err.Error(), status)
+		writeAppErr(w, err)
 		return
 	}
 	jsonResponse(w, http.StatusOK, blame)
@@ -275,7 +377,8 @@ func (s *Server) handleDiff(w http.ResponseWriter, r *http.Request) {
 
 	result, err := s.diffSvc.DiffRefs(r.Context(), owner, repo, parts[0], parts[1])
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		slog.Error("diff refs", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	jsonResponse(w, http.StatusOK, result)
@@ -299,7 +402,8 @@ func (s *Server) handleSemver(w http.ResponseWriter, r *http.Request) {
 
 	result, err := s.diffSvc.RecommendSemver(r.Context(), owner, repo, parts[0], parts[1])
 	if err != nil {
-		jsonError(w, err.Error(), http.StatusInternalServerError)
+		slog.Error("recommend semver", "error", err)
+		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	jsonResponse(w, http.StatusOK, result)

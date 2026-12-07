@@ -2,8 +2,8 @@ package service
 
 import (
 	"context"
-	"crypto/md5"
-	"fmt"
+	"crypto/sha256"
+	"encoding/base64"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -49,7 +49,8 @@ func TestEvaluateBranchUpdateGateRequiresSignedCommits(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	fp := fmt.Sprintf("%x", md5.Sum(pubKey.Marshal()))
+	hash := sha256.Sum256(pubKey.Marshal())
+	fp := "SHA256:" + base64.RawStdEncoding.EncodeToString(hash[:])
 	if err := db.CreateSSHKey(ctx, &models.SSHKey{
 		UserID:      user.ID,
 		Name:        "default",

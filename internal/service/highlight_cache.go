@@ -20,11 +20,28 @@ func NewHighlightCache(dir string) *HighlightCache {
 }
 
 func (c *HighlightCache) path(sha string) string {
+	if !isValidHex(sha) {
+		return ""
+	}
 	if len(sha) < 2 {
 		return filepath.Join(c.dir, sha+".json")
 	}
 	return filepath.Join(c.dir, sha[:2], sha+".json")
 }
+
+func isValidHex(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, c := range s {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+const maxCachedRanges = 50000
 
 func (c *HighlightCache) Get(sha string) (HighlightResult, bool) {
 	if c == nil || sha == "" {
@@ -47,8 +64,11 @@ func (c *HighlightCache) Get(sha string) (HighlightResult, bool) {
 }
 
 func (c *HighlightCache) Put(sha string, result HighlightResult) {
-	if c == nil || sha == "" {
+	if c == nil || sha == "" || !isValidHex(sha) {
 		return
+	}
+	if len(result.Highlights) > maxCachedRanges {
+		result.Highlights = result.Highlights[:maxCachedRanges]
 	}
 
 	p := c.path(sha)

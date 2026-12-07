@@ -2,7 +2,16 @@ name: CI
 
 on:
   push:
+    branches: [main]
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
+      - 'docs/**'
   pull_request:
+    paths-ignore:
+      - '*.md'
+      - 'LICENSE'
+      - 'docs/**'
   workflow_dispatch:
 
 permissions:
@@ -13,8 +22,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  backend:
-    name: Backend (go test)
+  test-and-build:
+    name: GoSX App & Backend (go vet + test + static build)
     runs-on: [self-hosted, Linux, X64, buildbox]
     timeout-minutes: 20
     steps:
@@ -24,14 +33,20 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.7'
+          go-version: '1.26'
           cache: true
 
-      - name: Test backend
-        run: go test ./...
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test full stack (API, Graft/Git, Bespoke Grammars, GoSX UI)
+        run: TMPDIR=/tmp go test -race ./...
+
+      - name: Build single static binary
+        run: CGO_ENABLED=0 go build -ldflags="-s -w" -o orchard ./cmd/orchard
 
   backend-vulncheck:
-    name: Backend (govulncheck)
+    name: Vulnerability Scan (govulncheck)
     runs-on: [self-hosted, Linux, X64, buildbox]
     timeout-minutes: 20
     steps:
@@ -41,43 +56,16 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.7'
+          go-version: '1.26'
           cache: true
 
       - name: Install govulncheck
-        run: go install golang.org/x/vuln/cmd/govulncheck@latest
+        run: go install golang.org/x/vuln/cmd/govulncheck@v1.1.4
 
       - name: Run govulncheck
         run: |
           GOVULNCHECK_BIN="$(go env GOPATH)/bin/govulncheck"
           "$GOVULNCHECK_BIN" ./...
-
-  frontend:
-    name: Frontend (lint + build)
-    runs-on: [self-hosted, Linux, X64, buildbox]
-    timeout-minutes: 20
-    defaults:
-      run:
-        working-directory: frontend
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: frontend/package-lock.json
-
-      - name: Install dependencies
-        run: npm ci
-
-      - name: Lint frontend
-        run: npm run lint
-
-      - name: Build frontend
-        run: npm run build
 
   postgres-integration:
     name: Postgres integration (migrate)
@@ -104,7 +92,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.7'
+          go-version: '1.26'
           cache: true
 
       - name: Run Postgres migration smoke test

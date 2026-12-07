@@ -1,0 +1,74 @@
+rule InstanceAdminWorkflowAccess priority 1 {
+    when {
+        actor.is_instance_admin == true
+    }
+    then AllowWorkflowAction {}
+}
+
+rule UserOwnerWorkflowAccess priority 2 {
+    when {
+        actor.is_user_owner == true
+    }
+    then AllowWorkflowAction {}
+}
+
+rule OrgOwnerWorkflowAccess priority 3 {
+    when {
+        actor.is_org_owner == true
+    }
+    then AllowWorkflowAction {}
+}
+
+rule LegacyOrgMemberWorkflowDispatch priority 10 {
+    when {
+        actor.is_org_member == true
+        and repo.has_team_rules == false
+        and (
+            request.action == "dispatch"
+            or request.action == "rerun"
+        )
+    }
+    then AllowWorkflowAction {}
+}
+
+rule CollaboratorWorkflowManage priority 20 {
+    when {
+        actor.has_collaborator == true
+        and request.action == "manage"
+        and actor.collaborator_can_manage_settings == true
+    }
+    then AllowWorkflowAction {}
+}
+
+rule CollaboratorWorkflowDispatch priority 21 {
+    when {
+        actor.has_collaborator == true
+        and (
+            request.action == "dispatch"
+            or request.action == "rerun"
+        )
+        and actor.collaborator_can_push == true
+    }
+    then AllowWorkflowAction {}
+}
+
+rule TeamWorkflowManage priority 30 {
+    when {
+        actor.has_team_access == true
+        and request.action == "manage"
+        and actor.team_can_manage_settings == true
+    }
+    then AllowWorkflowAction {}
+}
+
+rule TeamWorkflowDispatch priority 31 {
+    when {
+        actor.has_team_access == true
+        and (
+            request.action == "dispatch"
+            or request.action == "rerun"
+        )
+        and actor.team_can_push == true
+    }
+    then AllowWorkflowAction {}
+}

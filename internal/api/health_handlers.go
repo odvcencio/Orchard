@@ -75,6 +75,10 @@ type adminHealthDatabase struct {
 }
 
 func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
+	const healthTimeout = 10 * time.Second
+	ctx, cancel := context.WithTimeout(r.Context(), healthTimeout)
+	defer cancel()
+
 	resp := adminHealthResponse{
 		Status:    "ok",
 		Timestamp: time.Now().UTC(),
@@ -94,7 +98,7 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if statsProvider, ok := s.db.(instanceStatsProvider); ok {
-		stats, err := statsProvider.InstanceStats(r.Context())
+		stats, err := statsProvider.InstanceStats(ctx)
 		if err != nil {
 			resp.Errors = append(resp.Errors, "instance_stats")
 		} else {
@@ -109,7 +113,7 @@ func (s *Server) handleAdminHealth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if queueProvider, ok := s.db.(indexingQueueStatsProvider); ok {
-		stats, err := queueProvider.IndexingQueueStats(r.Context())
+		stats, err := queueProvider.IndexingQueueStats(ctx)
 		if err != nil {
 			resp.Errors = append(resp.Errors, "indexing_queue_stats")
 		} else {

@@ -9,11 +9,17 @@ import (
 	"github.com/odvcencio/orchard/internal/models"
 )
 
-type NotificationService struct {
-	db database.DB
+type notificationDB interface {
+	database.NotificationStore
+	database.OrgStore
+	database.RepoStore
 }
 
-func NewNotificationService(db database.DB) *NotificationService {
+type NotificationService struct {
+	db notificationDB
+}
+
+func NewNotificationService(db notificationDB) *NotificationService {
 	return &NotificationService{db: db}
 }
 
@@ -82,7 +88,17 @@ func (s *NotificationService) NotifyIssueComment(ctx context.Context, repo *mode
 	if err != nil {
 		return err
 	}
-	recipients := append(maintainers, issue.AuthorID)
+	recipients := make([]int64, 0, len(maintainers)+1)
+	seen := make(map[int64]bool, len(maintainers)+1)
+	for _, id := range maintainers {
+		if !seen[id] {
+			seen[id] = true
+			recipients = append(recipients, id)
+		}
+	}
+	if !seen[issue.AuthorID] {
+		recipients = append(recipients, issue.AuthorID)
+	}
 	repoID := repo.ID
 	issueID := issue.ID
 	return s.notify(ctx, recipients, actorID,

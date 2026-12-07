@@ -12,11 +12,10 @@ import (
 
 	gotdiff "github.com/odvcencio/graft/pkg/diff"
 	"github.com/odvcencio/graft/pkg/object"
-	"github.com/odvcencio/orchard/internal/graftstore"
+	gotstore "github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/internal/models"
-	"github.com/odvcencio/canopy/pkg/index"
-	"github.com/odvcencio/canopy/pkg/structdiff"
-	"github.com/odvcencio/canopy/pkg/xref"
+	"m31labs.dev/canopy/pkg/structdiff"
+	"m31labs.dev/canopy/pkg/xref"
 )
 
 type MergeGateResult struct {
@@ -65,7 +64,10 @@ func (s *PRService) UpsertPRCheckRun(ctx context.Context, run *models.PRCheckRun
 	run.Name = strings.TrimSpace(run.Name)
 	run.Status = normalizeStatus(run.Status)
 	run.Conclusion = strings.TrimSpace(strings.ToLower(run.Conclusion))
-	return s.db.UpsertPRCheckRun(ctx, run)
+	if err := s.db.UpsertPRCheckRun(ctx, run); err != nil {
+		return err
+	}
+	return s.syncWorkflowRunFromPRCheck(ctx, run)
 }
 
 func (s *PRService) ListPRCheckRuns(ctx context.Context, prID int64) ([]models.PRCheckRun, error) {
@@ -118,6 +120,11 @@ func (s *PRService) EvaluateBranchUpdateGate(ctx context.Context, repoID int64, 
 
 func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *models.PullRequest) (*MergeGateResult, error) {
 	result := &MergeGateResult{Allowed: true}
+	if pr != nil && pr.IsDraft {
+		result.Allowed = false
+		result.Reasons = append(result.Reasons, "pull request is still a draft")
+		return result, nil
+	}
 
 	rule, err := s.GetBranchProtectionRule(ctx, repoID, pr.TargetBranch)
 	if err != nil {
@@ -203,6 +210,10 @@ func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int
 	if err != nil {
 		return nil, nil, err
 	}
+	repo, err := s.repoSvc.GetByID(ctx, repoID)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	cfg, err := loadGraftOwnersForBranch(store, pr.TargetBranch)
 	if err != nil {
@@ -225,6 +236,9 @@ func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int
 		if authorID == pr.AuthorID {
 			continue
 		}
+		if review.DismissedAt != nil {
+			continue
+		}
 		if strings.EqualFold(strings.TrimSpace(review.State), models.ReviewStateApproved) {
 			u := strings.ToLower(strings.TrimSpace(review.AuthorName))
 			if u != "" {
@@ -242,9 +256,10 @@ func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int
 			continue
 		}
 
-		requiredUsers, unresolvedTeams := cfg.resolveOwners(owners)
-		sort.Strings(requiredUsers)
-		sort.Strings(unresolvedTeams)
+		requiredUsers, unresolvedTeams, err := cfg.resolveOwners(ctx, s.repoSvc.db, repo, owners)
+		if err != nil {
+			return nil, nil, err
+		}
 
 		approval := EntityOwnerApprovalGate{
 			Path:            ch.Path,
@@ -298,30 +313,56 @@ func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *mode
 		return nil, err
 	}
 
-	srcHash, err := store.Refs.Get("heads/" + pr.SourceBranch)
+	changedSet, srcMap, srcFiles, err := resolveChangedFiles(store, pr.SourceBranch, pr.TargetBranch)
 	if err != nil {
-		return nil, fmt.Errorf("resolve source branch %q: %w", pr.SourceBranch, err)
+		return nil, err
 	}
-	tgtHash, err := store.Refs.Get("heads/" + pr.TargetBranch)
+	if len(changedSet) == 0 {
+		return nil, nil
+	}
+
+	tmpDir, sourceDataByPath, err := materializeSourceTree(store, srcFiles, changedSet)
 	if err != nil {
-		return nil, fmt.Errorf("resolve target branch %q: %w", pr.TargetBranch, err)
+		return nil, err
+	}
+	defer os.RemoveAll(tmpDir)
+
+	parseErrByPath, symbolCountByPath, err := buildLintIndex(tmpDir)
+	if err != nil {
+		return nil, err
+	}
+
+	reasons := collectLintViolations(changedSet, srcMap, parseErrByPath, symbolCountByPath, sourceDataByPath)
+	return reasons, nil
+}
+
+// resolveChangedFiles resolves the source and target branch heads, flattens their
+// trees, and returns the set of changed paths along with the source file map and list.
+func resolveChangedFiles(store *gotstore.RepoStore, srcBranch, tgtBranch string) (map[string]struct{}, map[string]FileEntry, []FileEntry, error) {
+	srcHash, err := store.Refs.Get("heads/" + srcBranch)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve source branch %q: %w", srcBranch, err)
+	}
+	tgtHash, err := store.Refs.Get("heads/" + tgtBranch)
+	if err != nil {
+		return nil, nil, nil, fmt.Errorf("resolve target branch %q: %w", tgtBranch, err)
 	}
 	srcCommit, err := store.Objects.ReadCommit(srcHash)
 	if err != nil {
-		return nil, fmt.Errorf("read source commit %q: %w", string(srcHash), err)
+		return nil, nil, nil, fmt.Errorf("read source commit %q: %w", string(srcHash), err)
 	}
 	tgtCommit, err := store.Objects.ReadCommit(tgtHash)
 	if err != nil {
-		return nil, fmt.Errorf("read target commit %q: %w", string(tgtHash), err)
+		return nil, nil, nil, fmt.Errorf("read target commit %q: %w", string(tgtHash), err)
 	}
 
 	srcFiles, err := flattenTree(store.Objects, srcCommit.TreeHash, "")
 	if err != nil {
-		return nil, fmt.Errorf("flatten source tree: %w", err)
+		return nil, nil, nil, fmt.Errorf("flatten source tree: %w", err)
 	}
 	tgtFiles, err := flattenTree(store.Objects, tgtCommit.TreeHash, "")
 	if err != nil {
-		return nil, fmt.Errorf("flatten target tree: %w", err)
+		return nil, nil, nil, fmt.Errorf("flatten target tree: %w", err)
 	}
 
 	srcMap := make(map[string]FileEntry, len(srcFiles))
@@ -344,15 +385,16 @@ func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *mode
 			changedSet[path] = struct{}{}
 		}
 	}
-	if len(changedSet) == 0 {
-		return nil, nil
-	}
+	return changedSet, srcMap, srcFiles, nil
+}
 
+// materializeSourceTree writes all source files to a temporary directory and
+// returns the temp dir path plus the content bytes for files in the changed set.
+func materializeSourceTree(store *gotstore.RepoStore, srcFiles []FileEntry, changedSet map[string]struct{}) (string, map[string][]byte, error) {
 	tmpDir, err := os.MkdirTemp("", "orchard-pr-lint-*")
 	if err != nil {
-		return nil, err
+		return "", nil, err
 	}
-	defer os.RemoveAll(tmpDir)
 
 	sourceDataByPath := make(map[string][]byte, len(srcFiles))
 	for _, fe := range srcFiles {
@@ -365,20 +407,27 @@ func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *mode
 		}
 		fullPath := filepath.Join(tmpDir, fe.Path)
 		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
-			return nil, err
+			os.RemoveAll(tmpDir)
+			return "", nil, err
 		}
 		if err := os.WriteFile(fullPath, blob.Data, 0o644); err != nil {
-			return nil, err
+			os.RemoveAll(tmpDir)
+			return "", nil, err
 		}
 		if _, tracked := changedSet[fe.Path]; tracked {
 			sourceDataByPath[fe.Path] = blob.Data
 		}
 	}
+	return tmpDir, sourceDataByPath, nil
+}
 
-	builder := index.NewBuilder()
+// buildLintIndex runs the gts index builder over the given directory and returns
+// maps of parse errors and symbol counts keyed by normalized file path.
+func buildLintIndex(tmpDir string) (map[string]string, map[string]int, error) {
+	builder := newCodeIntelIndexBuilder()
 	idx, err := builder.BuildPath(tmpDir)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	parseErrByPath := make(map[string]string, len(idx.Errors))
@@ -397,10 +446,16 @@ func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *mode
 		}
 		symbolCountByPath[p] = len(f.Symbols)
 	}
+	return parseErrByPath, symbolCountByPath, nil
+}
 
+// collectLintViolations checks each changed file for parse errors or missing
+// symbols and returns deduplicated, sorted violation reason strings.
+func collectLintViolations(changedSet map[string]struct{}, srcMap map[string]FileEntry, parseErrByPath map[string]string, symbolCountByPath map[string]int, sourceDataByPath map[string][]byte) []string {
 	reasons := make([]string, 0)
 	seen := make(map[string]bool)
-	for path := range changedSet {
+	for rawPath := range changedSet {
+		path := strings.TrimPrefix(filepath.ToSlash(rawPath), "./")
 		if parseErr, ok := parseErrByPath[path]; ok {
 			reason := fmt.Sprintf("lint parse error in %s: %s", path, parseErr)
 			if !seen[reason] {
@@ -421,7 +476,7 @@ func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *mode
 		}
 	}
 	sort.Strings(reasons)
-	return reasons, nil
+	return reasons
 }
 
 func (s *PRService) evaluateNoNewDeadCode(ctx context.Context, repoID int64, pr *models.PullRequest) ([]string, error) {
@@ -841,6 +896,9 @@ func latestReviewsByAuthor(reviews []models.PRReview) map[int64]models.PRReview 
 func evaluateApprovals(reviews []models.PRReview, prAuthorID int64) (approvals int, hasChangesRequested bool) {
 	for authorID, review := range latestReviewsByAuthor(reviews) {
 		if authorID == prAuthorID {
+			continue
+		}
+		if review.DismissedAt != nil {
 			continue
 		}
 		switch strings.ToLower(strings.TrimSpace(review.State)) {

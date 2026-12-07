@@ -1,0 +1,168 @@
+rule InstanceAdminReadRepoAccess priority 1 {
+    when {
+        actor.is_instance_admin == true
+        and request.action == "read"
+    }
+    then AllowRepoAction {}
+}
+
+rule InstanceAdminWriteRepoAccess priority 2 {
+    when {
+        actor.is_instance_admin == true
+        and request.action != "read"
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule UserOwnerReadRepoAccess priority 3 {
+    when {
+        actor.is_user_owner == true
+        and request.action == "read"
+    }
+    then AllowRepoAction {}
+}
+
+rule UserOwnerWriteRepoAccess priority 4 {
+    when {
+        actor.is_user_owner == true
+        and request.action != "read"
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule OrgOwnerReadRepoAccess priority 5 {
+    when {
+        actor.is_org_owner == true
+        and request.action == "read"
+    }
+    then AllowRepoAction {}
+}
+
+rule OrgOwnerWriteRepoAccess priority 6 {
+    when {
+        actor.is_org_owner == true
+        and request.action != "read"
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule OrgMemberReadRepoAccess priority 10 {
+    when {
+        actor.is_org_member == true
+        and request.action == "read"
+    }
+    then AllowRepoAction {}
+}
+
+rule LegacyOrgMemberWriteRepoAccess priority 11 {
+    when {
+        actor.is_org_member == true
+        and repo.has_team_rules == false
+        and repo.is_archived != true
+        and (
+            request.action == "push"
+            or request.action == "merge"
+            or request.action == "manage_issues"
+        )
+    }
+    then AllowRepoAction {}
+}
+
+rule CollaboratorReadRepoAccess priority 20 {
+    when {
+        actor.has_collaborator == true
+        and request.action == "read"
+    }
+    then AllowRepoAction {}
+}
+
+rule CollaboratorPushRepoAccess priority 21 {
+    when {
+        actor.has_collaborator == true
+        and request.action == "push"
+        and actor.collaborator_can_push == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule CollaboratorMergeRepoAccess priority 22 {
+    when {
+        actor.has_collaborator == true
+        and request.action == "merge"
+        and actor.collaborator_can_merge == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule CollaboratorIssuesRepoAccess priority 23 {
+    when {
+        actor.has_collaborator == true
+        and request.action == "manage_issues"
+        and actor.collaborator_can_manage_issues == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule CollaboratorSettingsRepoAccess priority 24 {
+    when {
+        actor.has_collaborator == true
+        and request.action == "manage_settings"
+        and actor.collaborator_can_manage_settings == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule TeamReadRepoAccess priority 30 {
+    when {
+        actor.has_team_access == true
+        and request.action == "read"
+    }
+    then AllowRepoAction {}
+}
+
+rule TeamPushRepoAccess priority 31 {
+    when {
+        actor.has_team_access == true
+        and request.action == "push"
+        and actor.team_can_push == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule TeamMergeRepoAccess priority 32 {
+    when {
+        actor.has_team_access == true
+        and request.action == "merge"
+        and actor.team_can_merge == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule TeamIssuesRepoAccess priority 33 {
+    when {
+        actor.has_team_access == true
+        and request.action == "manage_issues"
+        and actor.team_can_manage_issues == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}
+
+rule TeamSettingsRepoAccess priority 34 {
+    when {
+        actor.has_team_access == true
+        and request.action == "manage_settings"
+        and actor.team_can_manage_settings == true
+        and repo.is_archived != true
+    }
+    then AllowRepoAction {}
+}

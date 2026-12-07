@@ -3,8 +3,36 @@ package config
 import (
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 )
+
+func TestBillingConfig(t *testing.T) {
+	defaults := Default().Billing
+	if defaults.EnforceProEntitlements || defaults.FreeSemanticDailyLimit != 100 || defaults.FreeContextDailyLimit != 50 {
+		t.Fatalf("billing defaults = %+v", defaults)
+	}
+	t.Setenv("ORCHARD_POLAR_PRODUCT_IDS", "legacy")
+	t.Setenv("ORCHARD_POLAR_PRO_PRODUCT_IDS", "pro-one, , pro-two ")
+	t.Setenv("ORCHARD_POLAR_TEAM_PRODUCT_IDS", " team ")
+	t.Setenv("ORCHARD_ENFORCE_PRO_ENTITLEMENTS", "true")
+	t.Setenv("ORCHARD_PRO_UPGRADE_URL", " https://example.test/upgrade ")
+	t.Setenv("ORCHARD_FREE_SEMANTIC_DAILY_LIMIT", "0")
+	t.Setenv("ORCHARD_FREE_CONTEXT_DAILY_LIMIT", "-1")
+
+	cfg, err := Load("")
+	if err != nil {
+		t.Fatal(err)
+	}
+	billing := cfg.Billing
+	if !slices.Equal(billing.PolarProductIDs, []string{"legacy"}) ||
+		!slices.Equal(billing.PolarProProductIDs, []string{"pro-one", "pro-two"}) ||
+		!slices.Equal(billing.PolarTeamProductIDs, []string{"team"}) ||
+		!billing.EnforceProEntitlements || billing.ProUpgradeURL != "https://example.test/upgrade" ||
+		billing.FreeSemanticDailyLimit != 0 || billing.FreeContextDailyLimit != 50 {
+		t.Fatalf("billing env overrides = %+v", billing)
+	}
+}
 
 func TestDefaultConfig(t *testing.T) {
 	cfg := Default()
@@ -42,6 +70,9 @@ func TestDefaultConfig(t *testing.T) {
 	if cfg.Launch.PrivateRepoAllowedUsers != nil {
 		t.Fatalf("Launch.PrivateRepoAllowedUsers = %#v, want nil", cfg.Launch.PrivateRepoAllowedUsers)
 	}
+	if cfg.Launch.ReleaseAllowedUsers != nil {
+		t.Fatalf("Launch.ReleaseAllowedUsers = %#v, want nil", cfg.Launch.ReleaseAllowedUsers)
+	}
 }
 
 func TestLoadAppliesEnvOverrides(t *testing.T) {
@@ -60,6 +91,7 @@ func TestLoadAppliesEnvOverrides(t *testing.T) {
 	t.Setenv("ORCHARD_REQUIRE_PRIVATE_REPO_PLAN", "true")
 	t.Setenv("ORCHARD_MAX_PRIVATE_REPOS_PER_USER", "3")
 	t.Setenv("ORCHARD_PRIVATE_REPO_ALLOWED_USERS", "alice, bob")
+	t.Setenv("ORCHARD_RELEASE_ALLOWED_USERS", "alice")
 
 	cfg, err := Load("")
 	if err != nil {
@@ -123,6 +155,12 @@ func TestLoadAppliesEnvOverrides(t *testing.T) {
 	if cfg.Launch.PrivateRepoAllowedUsers[1] != "bob" {
 		t.Fatalf("Launch.PrivateRepoAllowedUsers[1] = %q, want %q", cfg.Launch.PrivateRepoAllowedUsers[1], "bob")
 	}
+	if len(cfg.Launch.ReleaseAllowedUsers) != 1 {
+		t.Fatalf("Launch.ReleaseAllowedUsers length = %d, want 1", len(cfg.Launch.ReleaseAllowedUsers))
+	}
+	if cfg.Launch.ReleaseAllowedUsers[0] != "alice" {
+		t.Fatalf("Launch.ReleaseAllowedUsers[0] = %q, want %q", cfg.Launch.ReleaseAllowedUsers[0], "alice")
+	}
 }
 
 func TestLoadFromYAML(t *testing.T) {
@@ -155,6 +193,8 @@ launch:
   private_repo_allowed_users:
     - alice
     - bob
+  release_allowed_users:
+    - alice
 `)
 	if err := os.WriteFile(path, body, 0o644); err != nil {
 		t.Fatalf("WriteFile: %v", err)
@@ -209,5 +249,11 @@ launch:
 	}
 	if cfg.Launch.PrivateRepoAllowedUsers[1] != "bob" {
 		t.Fatalf("Launch.PrivateRepoAllowedUsers[1] = %q, want %q", cfg.Launch.PrivateRepoAllowedUsers[1], "bob")
+	}
+	if len(cfg.Launch.ReleaseAllowedUsers) != 1 {
+		t.Fatalf("Launch.ReleaseAllowedUsers length = %d, want 1", len(cfg.Launch.ReleaseAllowedUsers))
+	}
+	if cfg.Launch.ReleaseAllowedUsers[0] != "alice" {
+		t.Fatalf("Launch.ReleaseAllowedUsers[0] = %q, want %q", cfg.Launch.ReleaseAllowedUsers[0], "alice")
 	}
 }

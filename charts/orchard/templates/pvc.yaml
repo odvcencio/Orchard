@@ -1,0 +1,15 @@
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "orchard.fullname" . }}-data
+  labels:
+    {{- include "orchard.labels" . | nindent 4 }}
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: {{ .Values.api.storage.size }}
+  {{- if .Values.api.storage.storageClass }}
+  storageClassName: {{ .Values.api.storage.storageClass | quote }}
+  {{- end }}

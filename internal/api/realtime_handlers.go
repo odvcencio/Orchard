@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"net/http"
 	"time"
 )
@@ -41,6 +42,7 @@ func (s *Server) handleRepoEvents(w http.ResponseWriter, r *http.Request) {
 		case event := <-events:
 			body, err := json.Marshal(event)
 			if err != nil {
+				slog.Error("realtime: marshal event", "error", err)
 				continue
 			}
 			if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event.Type, body); err != nil {

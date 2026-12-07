@@ -6,6 +6,7 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 
@@ -85,8 +86,21 @@ func GotToGitCommit(c *object.CommitObj, treeGitHash GitHash, parentGitHashes []
 // entryHashes maps entry names to their pre-resolved git hashes.
 // entryModes maps entry names to git modes (e.g. "100644", "100755", "120000", "160000", "40000").
 func GotToGitTree(t *object.TreeObj, entryHashes map[string]GitHash, entryModes map[string]string) (GitHash, []byte) {
+	entries := make([]object.TreeEntry, len(t.Entries))
+	copy(entries, t.Entries)
+	sort.Slice(entries, func(i, j int) bool {
+		ki := entries[i].Name
+		if entries[i].IsDir {
+			ki += "/"
+		}
+		kj := entries[j].Name
+		if entries[j].IsDir {
+			kj += "/"
+		}
+		return ki < kj
+	})
 	var buf bytes.Buffer
-	for _, e := range t.Entries {
+	for _, e := range entries {
 		gh := entryHashes[e.Name]
 		mode := entryModes[e.Name]
 		if mode == "" {

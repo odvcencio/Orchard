@@ -7,7 +7,7 @@ import (
 	"strings"
 
 	"github.com/odvcencio/orchard/internal/models"
-	"github.com/odvcencio/canopy/pkg/model"
+	"m31labs.dev/canopy/pkg/model"
 )
 
 const (

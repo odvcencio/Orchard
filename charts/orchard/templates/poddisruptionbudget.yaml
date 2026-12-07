@@ -1,0 +1,27 @@
+{{- if gt (int .Values.api.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "orchard.fullname" . }}-api
+  labels:
+    {{- include "orchard.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "orchard.api.selectorLabels" . | nindent 6 }}
+{{- end }}
+---
+{{- if gt (int .Values.frontend.replicas) 1 }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "orchard.fullname" . }}-frontend
+  labels:
+    {{- include "orchard.labels" . | nindent 4 }}
+spec:
+  maxUnavailable: 1
+  selector:
+    matchLabels:
+      {{- include "orchard.frontend.selectorLabels" . | nindent 6 }}
+{{- end }}

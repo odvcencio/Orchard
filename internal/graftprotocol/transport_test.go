@@ -6,12 +6,17 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/graft/pkg/remote"
+	"github.com/odvcencio/graft/pkg/tqindex"
 	"github.com/odvcencio/orchard/internal/graftstore"
+	"github.com/odvcencio/orchard/pkg/grafthttp"
 )
 
 func TestPushObjectsAcceptsCommitWithMissingTreeUntilRefUpdate(t *testing.T) {
@@ -261,7 +266,7 @@ func TestWalkObjectsIncludesEntitiesFromEntityList(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	all, err := WalkObjects(store.Objects, commitHash, func(object.Hash) bool { return false })
+	all, err := grafthttp.WalkObjects(store.Objects, commitHash, func(object.Hash) bool { return false })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +310,7 @@ func TestWalkObjectsTraversesTagTarget(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	objs, err := WalkObjects(store.Objects, tagHash, func(object.Hash) bool { return false })
+	objs, err := grafthttp.WalkObjects(store.Objects, tagHash, func(object.Hash) bool { return false })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -624,12 +629,102 @@ func TestHandlerSetsProtocolHeaders(t *testing.T) {
 	if got := resp.Header.Get("Graft-Protocol"); got != "1" {
 		t.Fatalf("Graft-Protocol = %q, want %q", got, "1")
 	}
-	if got := resp.Header.Get("Graft-Capabilities"); got != "pack,zstd,sideband" {
-		t.Fatalf("Graft-Capabilities = %q, want %q", got, "pack,zstd,sideband")
+	if got := resp.Header.Get("Graft-Capabilities"); got != "pack,zstd,sideband,gtqv-sidecars" {
+		t.Fatalf("Graft-Capabilities = %q, want %q", got, "pack,zstd,sideband,gtqv-sidecars")
 	}
 	if got := resp.Header.Get("Graft-Limits"); got == "" {
 		t.Fatal("Graft-Limits header missing")
 	}
+}
+
+func TestSidecarTransport(t *testing.T) {
+	store, err := gotstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	valid, err := tqindex.MarshalGTQV(tqindex.DefaultCodec(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	corrupt := bytes.Clone(valid)
+	corrupt[len(corrupt)-1] ^= 1
+	opened := 0
+	h := NewHandler(
+		func(owner, repo string) (*gotstore.RepoStore, error) {
+			if owner != "alice" || repo != "repo" {
+				t.Fatalf("opened %s/%s, want alice/repo", owner, repo)
+			}
+			opened++
+			return store, nil
+		},
+		func(r *http.Request, owner, repo string, write bool) (int, error) {
+			if owner != "alice" || repo != "repo" || write != (r.Method == http.MethodPut) {
+				t.Fatalf("authorized %s %s/%s with write=%v", r.Method, owner, repo, write)
+			}
+			switch r.Header.Get("Authorization") {
+			case "writer":
+				return http.StatusOK, nil
+			case "reader":
+				if write {
+					return http.StatusForbidden, errors.New("write permission required")
+				}
+				return http.StatusOK, nil
+			default:
+				return http.StatusUnauthorized, errors.New("authentication required")
+			}
+		},
+		nil,
+	)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	const collection = "/graft/alice/repo/sidecars"
+	const item = collection + "/pack%20one.gtqv"
+	request := func(method, path, auth string, body []byte, status int) *httptest.ResponseRecorder {
+		t.Helper()
+		r := httptest.NewRequest(method, path, bytes.NewReader(body))
+		r.Header.Set("Authorization", auth)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, r)
+		if w.Code != status {
+			t.Fatalf("%s %s returned %d, want %d: %s", method, path, w.Code, status, w.Body.String())
+		}
+		return w
+	}
+
+	request(http.MethodGet, collection, "", nil, http.StatusUnauthorized)
+	request(http.MethodGet, item, "", nil, http.StatusUnauthorized)
+	request(http.MethodPut, item, "", valid, http.StatusUnauthorized)
+	request(http.MethodPut, item, "reader", valid, http.StatusForbidden)
+	for _, name := range []string{"..%2Fescape.gtqv", "..%5Cescape.gtqv", "%2E%2E", "%2Fescape.gtqv"} {
+		request(http.MethodPut, collection+"/"+name, "writer", valid, http.StatusBadRequest)
+		request(http.MethodGet, collection+"/"+name, "reader", nil, http.StatusBadRequest)
+	}
+	if opened != 0 {
+		t.Fatalf("denied requests opened the repository %d times", opened)
+	}
+
+	request(http.MethodPut, item, "writer", valid, http.StatusNoContent)
+	request(http.MethodPut, item, "writer", corrupt, http.StatusBadRequest)
+	download := request(http.MethodGet, item, "reader", nil, http.StatusOK)
+	if !bytes.Equal(download.Body.Bytes(), valid) || download.Header().Get("Content-Type") != "application/octet-stream" {
+		t.Fatal("download did not return the verified raw upload")
+	}
+
+	list := request(http.MethodGet, collection, "reader", nil, http.StatusOK)
+	var entries []grafthttp.SidecarInfo
+	if err := json.Unmarshal(list.Body.Bytes(), &entries); err != nil {
+		t.Fatal(err)
+	}
+	want := []grafthttp.SidecarInfo{{Name: "pack one.gtqv", Size: int64(len(valid))}}
+	if !slices.Equal(entries, want) {
+		t.Fatalf("sidecars = %+v, want %+v", entries, want)
+	}
+
+	if err := os.WriteFile(filepath.Join(store.Root(), "objects", "pack", want[0].Name), corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	request(http.MethodGet, item, "reader", nil, http.StatusInternalServerError)
+	request(http.MethodGet, collection, "reader", nil, http.StatusInternalServerError)
 }
 
 func TestStructuredErrorResponse(t *testing.T) {
@@ -688,4 +783,46 @@ func containsHashString(objs []struct {
 		}
 	}
 	return false
+}
+
+func TestGraftV012RemoteClientSidecarConformance(t *testing.T) {
+	store, err := gotstore.Open(filepath.Join(t.TempDir(), "repo"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := NewHandler(func(owner, repo string) (*gotstore.RepoStore, error) { return store, nil }, nil, nil)
+	mux := http.NewServeMux()
+	h.RegisterRoutes(mux)
+	ts := httptest.NewServer(mux)
+	defer ts.Close()
+
+	client, err := remote.NewClient(ts.URL + "/alice/demo")
+	if err != nil {
+		t.Fatalf("NewClient: %v", err)
+	}
+	valid, err := tqindex.MarshalGTQV(tqindex.DefaultCodec(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := client.UploadSidecar(t.Context(), remote.PackSidecar{Name: "pack-v012.gtqv", Data: valid}); err != nil {
+		t.Fatalf("UploadSidecar: %v", err)
+	}
+	if caps := client.ServerCapabilities(); caps == nil || !caps.Has(remote.CapGTQVSidecars) {
+		t.Fatalf("expected server to advertise %q capability, got %v", remote.CapGTQVSidecars, caps)
+	}
+	listed, err := client.ListSidecars(t.Context())
+	if err != nil {
+		t.Fatalf("ListSidecars: %v", err)
+	}
+	if len(listed) != 1 || listed[0].Name != "pack-v012.gtqv" || listed[0].Size != int64(len(valid)) {
+		t.Fatalf("ListSidecars = %+v", listed)
+	}
+	got, err := client.DownloadSidecar(t.Context(), "pack-v012.gtqv")
+	if err != nil {
+		t.Fatalf("DownloadSidecar: %v", err)
+	}
+	if !bytes.Equal(got.Data, valid) {
+		t.Fatalf("downloaded sidecar payload mismatch (%d vs %d bytes)", len(got.Data), len(valid))
+	}
 }

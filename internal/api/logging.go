@@ -4,8 +4,10 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"log/slog"
+	"math"
 	"net"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -91,7 +93,7 @@ func newTokenBucketLimiter(ratePerSec, burst float64) *tokenBucketLimiter {
 	}
 }
 
-func (l *tokenBucketLimiter) allow(key string, now time.Time) bool {
+func (l *tokenBucketLimiter) allow(key string, now time.Time) (bool, int) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -123,7 +125,11 @@ func (l *tokenBucketLimiter) allow(key string, now time.Time) bool {
 		}
 		l.lastCleanup = now
 	}
-	return allowed
+	remaining := int(math.Floor(b.tokens))
+	if remaining < 0 {
+		remaining = 0
+	}
+	return allowed, remaining
 }
 
 type requestRateLimiter struct {
@@ -164,6 +170,18 @@ func generateRequestID() string {
 	return hex.EncodeToString(b[:])
 }
 
+func panicRecoveryMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if err := recover(); err != nil {
+				slog.Error("panic recovered", "error", err, "path", r.URL.Path)
+				http.Error(w, `{"error":"internal server error"}`, http.StatusInternalServerError)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
 func requestLoggingMiddleware(ipResolver clientIPResolver, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		start := time.Now()
@@ -202,11 +220,17 @@ func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 		if strings.HasPrefix(path, "/api/") || strings.HasPrefix(path, "/git/") || strings.HasPrefix(path, "/graft/") {
 			origin := strings.TrimSpace(r.Header.Get("Origin"))
 			switch {
-			case wildcard || len(allowed) == 0:
+			case wildcard:
 				w.Header().Set("Access-Control-Allow-Origin", "*")
+			case origin != "" && len(allowed) == 0:
+				// No origins configured — reflect the request origin (safe for same-origin deployments)
+				w.Header().Set("Access-Control-Allow-Origin", origin)
+				w.Header().Set("Access-Control-Allow-Credentials", "true")
+				w.Header().Set("Vary", "Origin")
 			case origin != "":
 				if _, ok := allowed[origin]; ok {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
+					w.Header().Set("Access-Control-Allow-Credentials", "true")
 					w.Header().Set("Vary", "Origin")
 				}
 			}
@@ -244,19 +268,27 @@ func requestRateLimitMiddleware(ipResolver clientIPResolver, limiter *requestRat
 		key := ipResolver.clientIPFromRequest(r)
 		now := time.Now()
 		allowed := true
+		remaining := 0
+		burst := 0
 		switch scope {
 		case "auth":
-			allowed = limiter.auth.allow(key, now)
+			burst = int(authRateLimitBurst)
+			allowed, remaining = limiter.auth.allow(key, now)
 		case "api":
-			allowed = limiter.api.allow(key, now)
+			burst = int(apiRateLimitBurst)
+			allowed, remaining = limiter.api.allow(key, now)
 		case "protocol":
-			allowed = limiter.protocol.allow(key, now)
+			burst = int(protocolRateLimitBurst)
+			allowed, remaining = limiter.protocol.allow(key, now)
 		}
+		w.Header().Set("X-RateLimit-Limit", strconv.Itoa(burst))
 		if !allowed {
+			w.Header().Set("X-RateLimit-Remaining", "0")
 			w.Header().Set("Retry-After", "1")
 			http.Error(w, `{"error":"rate limit exceeded"}`, http.StatusTooManyRequests)
 			return
 		}
+		w.Header().Set("X-RateLimit-Remaining", strconv.Itoa(remaining))
 		next.ServeHTTP(w, r)
 	})
 }
@@ -295,6 +327,12 @@ func (r clientIPResolver) trustXForwardedFor(req *http.Request) bool {
 	return false
 }
 
+// auditIP extracts the client IP for audit log entries, using the same
+// trusted-proxy-aware logic as the request logging middleware.
+func (r clientIPResolver) auditIP(req *http.Request) string {
+	return r.clientIPFromRequest(req)
+}
+
 func requestBodyLimitMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if !strings.HasPrefix(r.URL.Path, "/api/v1/") {
@@ -312,6 +350,22 @@ func requestBodyLimitMiddleware(next http.Handler) http.Handler {
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, maxAPIBodyBytes)
+		next.ServeHTTP(w, r)
+	})
+}
+
+func securityHeadersMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
+		w.Header().Set("X-XSS-Protection", "1; mode=block")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("X-Orchard-PQC-KEM", "X25519MLKEM768")
+		w.Header().Set("X-Orchard-PQC-Sig", "hybrid-ed25519-mldsa65")
+		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
+			w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")
+		}
 		next.ServeHTTP(w, r)
 	})
 }

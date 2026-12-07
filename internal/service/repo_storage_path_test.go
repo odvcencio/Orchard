@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -117,6 +118,36 @@ func TestOpenStoreByIDPendingStoragePathPrefersLegacyPath(t *testing.T) {
 	tenantPath := filepath.Join(storageRoot, "tenant-a", fmt.Sprintf("%d", repo.ID))
 	if _, err := os.Stat(tenantPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("expected tenant path to be absent, got err=%v", err)
+	}
+}
+
+func TestDeleteRemovesRepositoryStorage(t *testing.T) {
+	ctx, db, storageRoot := setupRepoStoragePathTestDB(t)
+	owner := createRepoStoragePathTestUser(t, ctx, db, "owner-delete")
+
+	repoSvc := NewRepoService(db, storageRoot)
+	repo, err := repoSvc.Create(ctx, owner.ID, "repo-delete", "", false)
+	if err != nil {
+		t.Fatalf("create repo: %v", err)
+	}
+
+	assetPath := filepath.Join(repo.StoragePath, ".orchard", "release-assets", "sample.bin")
+	if err := os.MkdirAll(filepath.Dir(assetPath), 0o755); err != nil {
+		t.Fatalf("create release asset dir: %v", err)
+	}
+	if err := os.WriteFile(assetPath, []byte("asset"), 0o644); err != nil {
+		t.Fatalf("write release asset: %v", err)
+	}
+
+	if err := repoSvc.Delete(ctx, repo.ID); err != nil {
+		t.Fatalf("delete repo: %v", err)
+	}
+
+	if _, err := db.GetRepositoryByID(ctx, repo.ID); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("expected repository row deleted, got err=%v", err)
+	}
+	if _, err := os.Stat(repo.StoragePath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected repo storage removed, got err=%v", err)
 	}
 }
 

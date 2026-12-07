@@ -134,6 +134,68 @@ func TestSQLiteUpdateRepositoryStoragePath(t *testing.T) {
 	}
 }
 
+func TestSQLiteRepositoryPersistsMergePolicy(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	db, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	user := &models.User{Username: "carol", Email: "carol@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+
+	repo := &models.Repository{
+		OwnerUserID:               &user.ID,
+		Name:                      "repo",
+		Description:               "repo",
+		DefaultBranch:             "main",
+		AllowedMergeMethods:       []string{RepoMergeMethodSquash},
+		DeleteSourceBranchOnMerge: BoolPtr(false),
+		IsPrivate:                 false,
+		StoragePath:               "pending",
+	}
+	if err := db.CreateRepository(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := db.GetRepositoryByID(ctx, repo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(got.AllowedMergeMethods) != 1 || got.AllowedMergeMethods[0] != RepoMergeMethodSquash {
+		t.Fatalf("unexpected allowed merge methods: %+v", got.AllowedMergeMethods)
+	}
+	if got.DeleteSourceBranchOnMerge == nil || *got.DeleteSourceBranchOnMerge {
+		t.Fatalf("expected delete_source_branch_on_merge=false, got %+v", got.DeleteSourceBranchOnMerge)
+	}
+
+	repo.Description = "updated"
+	repo.AllowedMergeMethods = []string{RepoMergeMethodStructural, RepoMergeMethodRebase}
+	repo.DeleteSourceBranchOnMerge = BoolPtr(true)
+	if err := db.UpdateRepository(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	updated, err := db.GetRepositoryByID(ctx, repo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(updated.AllowedMergeMethods) != 2 || updated.AllowedMergeMethods[0] != RepoMergeMethodStructural || updated.AllowedMergeMethods[1] != RepoMergeMethodRebase {
+		t.Fatalf("unexpected updated allowed merge methods: %+v", updated.AllowedMergeMethods)
+	}
+	if updated.DeleteSourceBranchOnMerge == nil || !*updated.DeleteSourceBranchOnMerge {
+		t.Fatalf("expected delete_source_branch_on_merge=true after update, got %+v", updated.DeleteSourceBranchOnMerge)
+	}
+}
+
 func TestSQLiteRepositoryPersistsParentRepoID(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	db, err := OpenSQLite(dbPath)
@@ -573,6 +635,10 @@ func TestSQLiteCreatePullRequestAssignsUniqueNumbersConcurrently(t *testing.T) {
 	if err := db.CreateUser(ctx, user); err != nil {
 		t.Fatal(err)
 	}
+	bob := &models.User{Username: "bob", Email: "bob@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
 	repo := &models.Repository{
 		OwnerUserID:   &user.ID,
 		Name:          "repo",
@@ -654,6 +720,10 @@ func TestSQLiteListPullRequestsPageAppliesStateAndOffset(t *testing.T) {
 	if err := db.CreateUser(ctx, user); err != nil {
 		t.Fatal(err)
 	}
+	bob := &models.User{Username: "bob", Email: "bob@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
 	repo := &models.Repository{
 		OwnerUserID:   &user.ID,
 		Name:          "repo",
@@ -712,6 +782,10 @@ func TestSQLiteSetHashMappingRemapsGitHash(t *testing.T) {
 	if err := db.CreateUser(ctx, user); err != nil {
 		t.Fatal(err)
 	}
+	bob := &models.User{Username: "bob", Email: "bob@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
 	repo := &models.Repository{
 		OwnerUserID:   &user.ID,
 		Name:          "repo",
@@ -765,6 +839,10 @@ func TestSQLiteCommitMetadataUpsertAndGet(t *testing.T) {
 
 	user := &models.User{Username: "alice", Email: "alice@example.com", PasswordHash: "x"}
 	if err := db.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	bob := &models.User{Username: "bob", Email: "bob@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, bob); err != nil {
 		t.Fatal(err)
 	}
 	repo := &models.Repository{
@@ -1685,6 +1763,74 @@ func TestSQLiteBranchProtectionRuleCRUD(t *testing.T) {
 	}
 }
 
+func TestSQLiteProtectedTagRuleCRUD(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "test.db")
+	db, err := OpenSQLite(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+
+	ctx := context.Background()
+	if err := db.Migrate(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	user := &models.User{Username: "alice", Email: "alice@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, user); err != nil {
+		t.Fatal(err)
+	}
+	repo := &models.Repository{
+		OwnerUserID:   &user.ID,
+		Name:          "repo",
+		DefaultBranch: "main",
+		StoragePath:   "pending",
+	}
+	if err := db.CreateRepository(ctx, repo); err != nil {
+		t.Fatal(err)
+	}
+
+	rule := &models.ProtectedTagRule{
+		RepoID:      repo.ID,
+		Pattern:     "release/*",
+		Enabled:     true,
+		AllowUpdate: false,
+		AllowDelete: true,
+	}
+	if err := db.UpsertProtectedTagRule(ctx, rule); err != nil {
+		t.Fatal(err)
+	}
+	if rule.ID == 0 {
+		t.Fatal("expected rule ID to be set")
+	}
+
+	got, err := db.GetProtectedTagRule(ctx, repo.ID, "release/*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Pattern != "release/*" || !got.Enabled {
+		t.Fatalf("unexpected protected tag rule: %+v", got)
+	}
+	if got.AllowUpdate || !got.AllowDelete {
+		t.Fatalf("unexpected allow flags: %+v", got)
+	}
+
+	rules, err := db.ListProtectedTagRules(ctx, repo.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rules) != 1 || rules[0].Pattern != "release/*" {
+		t.Fatalf("unexpected protected tag rules: %+v", rules)
+	}
+
+	if err := db.DeleteProtectedTagRule(ctx, repo.ID, "release/*"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.GetProtectedTagRule(ctx, repo.ID, "release/*"); err == nil {
+		t.Fatal("expected deleted protected tag rule lookup to fail")
+	}
+}
+
 func TestSQLitePRCheckRunUpsertAndList(t *testing.T) {
 	dbPath := filepath.Join(t.TempDir(), "test.db")
 	db, err := OpenSQLite(dbPath)
@@ -1872,6 +2018,10 @@ func TestSQLiteIssueCRUDAndComments(t *testing.T) {
 	if err := db.CreateUser(ctx, user); err != nil {
 		t.Fatal(err)
 	}
+	bob := &models.User{Username: "bob", Email: "bob@example.com", PasswordHash: "x"}
+	if err := db.CreateUser(ctx, bob); err != nil {
+		t.Fatal(err)
+	}
 	repo := &models.Repository{
 		OwnerUserID:   &user.ID,
 		Name:          "repo",
@@ -1916,6 +2066,14 @@ func TestSQLiteIssueCRUDAndComments(t *testing.T) {
 	issue.Title = "Issue closed"
 	issue.State = "closed"
 	issue.ClosedAt = &now
+	issue.Labels = []models.IssueLabel{
+		{Name: "bug", Color: "#ef4444"},
+		{Name: "frontend", Color: "#0ea5e9"},
+	}
+	issue.Assignees = []models.IssueAssignee{
+		{Username: "alice"},
+		{Username: "bob"},
+	}
 	if err := db.UpdateIssue(ctx, issue); err != nil {
 		t.Fatal(err)
 	}
@@ -1926,6 +2084,21 @@ func TestSQLiteIssueCRUDAndComments(t *testing.T) {
 	}
 	if gotIssue.State != "closed" || gotIssue.ClosedAt == nil {
 		t.Fatalf("expected closed issue with closed_at, got %+v", gotIssue)
+	}
+
+	labelsByIssue, err := db.ListIssueLabelsForIssues(ctx, []int64{issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(labelsByIssue[issue.ID]) != 2 {
+		t.Fatalf("expected 2 labels in metadata lookup, got %+v", labelsByIssue[issue.ID])
+	}
+	assigneesByIssue, err := db.ListIssueAssigneesForIssues(ctx, []int64{issue.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(assigneesByIssue[issue.ID]) != 2 {
+		t.Fatalf("expected 2 assignees in metadata lookup, got %+v", assigneesByIssue[issue.ID])
 	}
 
 	comment := &models.IssueComment{

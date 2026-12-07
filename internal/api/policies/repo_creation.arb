@@ -1,0 +1,42 @@
+rule PublicRepoPolicy priority 1 {
+    when {
+        policy.max_public_repos == 0
+        or account.public_repo_count < policy.max_public_repos
+    }
+    then AllowPublic {}
+    otherwise DenyPublic {
+        reason: "public repository limit reached for this account",
+    }
+}
+
+rule PrivateReposDisabled priority 1 {
+    when { policy.restrict_to_public == true }
+    then DenyPrivate {
+        reason: "private repositories are disabled on this instance",
+    }
+}
+
+rule PrivatePlanRequired priority 2 {
+    when {
+        policy.require_private_plan == true
+        and account.private_plan_eligible == false
+    }
+    then DenyPrivate {
+        reason: "private repositories require an eligible plan for this account",
+    }
+}
+
+rule PrivateRepoLimitReached priority 3 {
+    when {
+        policy.max_private_repos > 0
+        and account.private_repo_count >= policy.max_private_repos
+    }
+    then DenyPrivate {
+        reason: "private repository limit reached for this account",
+    }
+}
+
+rule PrivateRepoAllowed priority 100 {
+    when { true }
+    then AllowPrivate {}
+}

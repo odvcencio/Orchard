@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"runtime"
 	"sort"
 	"strings"
@@ -14,9 +15,10 @@ import (
 	"github.com/odvcencio/graft/pkg/diff"
 	"github.com/odvcencio/graft/pkg/merge"
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/orchard/internal/apperr"
 	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/entityutil"
-	"github.com/odvcencio/orchard/internal/graftstore"
+	gotstore "github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/internal/models"
 	"golang.org/x/sync/errgroup"
 )
@@ -44,6 +46,17 @@ type FileMergeInfo struct {
 	Path          string `json:"path"`
 	Status        string `json:"status"` // "clean", "conflict", "added", "deleted"
 	ConflictCount int    `json:"conflict_count"`
+}
+
+const (
+	MergeMethodStructural = "structural"
+	MergeMethodSquash     = "squash"
+	MergeMethodRebase     = "rebase"
+)
+
+type MergeOptions struct {
+	Method             string
+	DeleteSourceBranch bool
 }
 
 // MergeConflictError reports file paths that have unresolved merge conflicts.
@@ -162,24 +175,45 @@ func (h *mergePreviewExpiryHeap) Pop() any {
 	return entry
 }
 
+type prDB interface {
+	database.PRStore
+	database.CodeIntelStore
+	database.UserStore
+}
+
 type PRService struct {
-	db           database.DB
-	repoSvc      *RepoService
-	browseSvc    *BrowseService
-	codeIntelSvc *CodeIntelService
-	lineageSvc   *EntityLineageService
+	db                 prDB
+	repoSvc            *RepoService
+	browseSvc          *BrowseService
+	codeIntelSvc       *CodeIntelService
+	lineageSvc         *EntityLineageService
+	protectedTagPolicy *protectedTagPolicy
 
 	mergePreviewMu     sync.RWMutex
 	mergePreviewCache  map[string]*mergePreviewCacheEntry
 	mergePreviewExpiry mergePreviewExpiryHeap
 }
 
-func NewPRService(db database.DB, repoSvc *RepoService, browseSvc *BrowseService) *PRService {
+func NewPRService(db prDB, repoSvc *RepoService, browseSvc *BrowseService) *PRService {
 	return &PRService{
-		db:                db,
-		repoSvc:           repoSvc,
-		browseSvc:         browseSvc,
-		mergePreviewCache: make(map[string]*mergePreviewCacheEntry),
+		db:                 db,
+		repoSvc:            repoSvc,
+		browseSvc:          browseSvc,
+		protectedTagPolicy: newProtectedTagPolicy(),
+		mergePreviewCache:  make(map[string]*mergePreviewCacheEntry),
+	}
+}
+
+func NormalizeMergeMethod(method string) string {
+	switch strings.TrimSpace(strings.ToLower(method)) {
+	case "", MergeMethodStructural:
+		return MergeMethodStructural
+	case MergeMethodSquash:
+		return MergeMethodSquash
+	case MergeMethodRebase:
+		return MergeMethodRebase
+	default:
+		return ""
 	}
 }
 
@@ -191,12 +225,13 @@ func (s *PRService) SetLineageService(lineageSvc *EntityLineageService) {
 	s.lineageSvc = lineageSvc
 }
 
-func (s *PRService) Create(ctx context.Context, repoID, authorID int64, title, body, srcBranch, tgtBranch string) (*models.PullRequest, error) {
+func (s *PRService) Create(ctx context.Context, repoID, authorID int64, title, body, srcBranch, tgtBranch string, isDraft bool) (*models.PullRequest, error) {
 	pr := &models.PullRequest{
 		RepoID:       repoID,
 		Title:        title,
 		Body:         body,
 		State:        models.PullRequestStateOpen,
+		IsDraft:      isDraft,
 		AuthorID:     authorID,
 		SourceBranch: srcBranch,
 		TargetBranch: tgtBranch,
@@ -241,8 +276,14 @@ func (s *PRService) Diff(ctx context.Context, owner, repo string, pr *models.Pul
 		return nil, err
 	}
 
-	srcFiles, _ := flattenTree(store.Objects, srcCommit.TreeHash, "")
-	tgtFiles, _ := flattenTree(store.Objects, tgtCommit.TreeHash, "")
+	srcFiles, err := flattenTree(store.Objects, srcCommit.TreeHash, "")
+	if err != nil {
+		return nil, fmt.Errorf("flatten source tree: %w", err)
+	}
+	tgtFiles, err := flattenTree(store.Objects, tgtCommit.TreeHash, "")
+	if err != nil {
+		return nil, fmt.Errorf("flatten target tree: %w", err)
+	}
 
 	tgtMap := make(map[string]FileEntry, len(tgtFiles))
 	for _, f := range tgtFiles {
@@ -262,9 +303,19 @@ func (s *PRService) Diff(ctx context.Context, owner, repo string, pr *models.Pul
 		}
 		var tgtData, srcData []byte
 		if exists {
-			tgtData, _ = readBlobData(store.Objects, object.Hash(tgtEntry.BlobHash))
+			var err error
+			tgtData, err = readBlobData(store.Objects, object.Hash(tgtEntry.BlobHash))
+			if err != nil {
+				slog.Error("pr diff: read target blob", "error", err, "path", path)
+				continue
+			}
 		}
-		srcData, _ = readBlobData(store.Objects, object.Hash(srcEntry.BlobHash))
+		var err error
+		srcData, err = readBlobData(store.Objects, object.Hash(srcEntry.BlobHash))
+		if err != nil {
+			slog.Error("pr diff: read source blob", "error", err, "path", path)
+			continue
+		}
 		fd, err := diff.DiffFiles(path, tgtData, srcData)
 		if err != nil || len(fd.Changes) == 0 {
 			continue
@@ -275,7 +326,11 @@ func (s *PRService) Diff(ctx context.Context, owner, repo string, pr *models.Pul
 	for path, tgtEntry := range tgtMap {
 		if _, exists := srcMap[path]; !exists {
 			// File only in target (deleted in source branch perspective — or new in target)
-			tgtData, _ := readBlobData(store.Objects, object.Hash(tgtEntry.BlobHash))
+			tgtData, err := readBlobData(store.Objects, object.Hash(tgtEntry.BlobHash))
+			if err != nil {
+				slog.Error("pr diff: read target-only blob", "error", err, "path", path)
+				continue
+			}
 			fd, err := diff.DiffFiles(path, tgtData, nil)
 			if err != nil || len(fd.Changes) == 0 {
 				continue
@@ -283,6 +338,10 @@ func (s *PRService) Diff(ctx context.Context, owner, repo string, pr *models.Pul
 			fileDiffs = append(fileDiffs, fileDiffToResponse(fd))
 		}
 	}
+
+	sort.Slice(fileDiffs, func(i, j int) bool {
+		return fileDiffs[i].Path < fileDiffs[j].Path
+	})
 
 	return &DiffResponse{
 		Base:  string(tgtHash),
@@ -389,27 +448,115 @@ func (s *PRService) MergePreview(ctx context.Context, owner, repo string, pr *mo
 	return resp, nil
 }
 
-// Merge executes the structural merge, creating a merge commit.
-func (s *PRService) Merge(ctx context.Context, owner, repo string, pr *models.PullRequest, mergerName string) (object.Hash, error) {
+// Merge executes the merge using the specified strategy: structural (three-way
+// merge commit), squash (single commit), or rebase (replay source commits onto
+// target tip creating linear history).
+func (s *PRService) Merge(ctx context.Context, owner, repo string, pr *models.PullRequest, mergerName string, opts MergeOptions) (object.Hash, bool, error) {
+	method := NormalizeMergeMethod(opts.Method)
+	if method == "" {
+		return "", false, fmt.Errorf("unsupported merge method %q", opts.Method)
+	}
 	store, err := s.repoSvc.OpenStore(ctx, owner, repo)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	srcHash, err := store.Refs.Get("heads/" + pr.SourceBranch)
 	if err != nil {
-		return "", fmt.Errorf("source branch: %w", err)
+		return "", false, apperr.Newf(apperr.Conflict, err, "source branch %s not found", pr.SourceBranch)
 	}
 	tgtHash, err := store.Refs.Get("heads/" + pr.TargetBranch)
 	if err != nil {
-		return "", fmt.Errorf("target branch: %w", err)
+		return "", false, apperr.Newf(apperr.Conflict, err, "target branch %s not found", pr.TargetBranch)
 	}
 
 	baseHash, err := s.findMergeBaseCached(ctx, pr.RepoID, store.Objects, tgtHash, srcHash)
 	if err != nil {
-		return "", fmt.Errorf("find merge base: %w", err)
+		return "", false, fmt.Errorf("find merge base: %w", err)
 	}
 
+	switch method {
+	case MergeMethodRebase:
+		return s.mergeRebase(ctx, owner, repo, pr, mergerName, opts, store, srcHash, tgtHash, baseHash)
+	case MergeMethodSquash:
+		return s.mergeSquash(ctx, owner, repo, pr, mergerName, opts, store, srcHash, tgtHash, baseHash)
+	default:
+		return s.mergeStructural(ctx, owner, repo, pr, mergerName, opts, store, srcHash, tgtHash, baseHash)
+	}
+}
+
+// mergeStructural performs a three-way merge producing a merge commit with two
+// parents (target and source).
+func (s *PRService) mergeStructural(
+	ctx context.Context,
+	owner, repo string,
+	pr *models.PullRequest,
+	mergerName string,
+	opts MergeOptions,
+	store *gotstore.RepoStore,
+	srcHash, tgtHash, baseHash object.Hash,
+) (object.Hash, bool, error) {
+	mergeTreeHash, err := s.buildThreeWayMergeTree(ctx, store, baseHash, srcHash, tgtHash)
+	if err != nil {
+		return "", false, err
+	}
+
+	commitMessage := fmt.Sprintf("Merge pull request #%d: %s", pr.Number, pr.Title)
+	mergeCommit := &object.CommitObj{
+		TreeHash:  mergeTreeHash,
+		Parents:   []object.Hash{tgtHash, srcHash},
+		Author:    mergerName,
+		Timestamp: time.Now().Unix(),
+		Message:   commitMessage,
+	}
+	mergeCommitHash, err := store.Objects.WriteCommit(mergeCommit)
+	if err != nil {
+		return "", false, fmt.Errorf("write merge commit: %w", err)
+	}
+
+	return s.finalizeMerge(ctx, owner, repo, pr, opts, store, mergeCommitHash, srcHash, tgtHash, MergeMethodStructural)
+}
+
+// mergeSquash performs a three-way merge producing a single squash commit with
+// only the target as its parent, resulting in a linear history.
+func (s *PRService) mergeSquash(
+	ctx context.Context,
+	owner, repo string,
+	pr *models.PullRequest,
+	mergerName string,
+	opts MergeOptions,
+	store *gotstore.RepoStore,
+	srcHash, tgtHash, baseHash object.Hash,
+) (object.Hash, bool, error) {
+	mergeTreeHash, err := s.buildThreeWayMergeTree(ctx, store, baseHash, srcHash, tgtHash)
+	if err != nil {
+		return "", false, err
+	}
+
+	commitMessage := fmt.Sprintf("Squash merge pull request #%d: %s", pr.Number, pr.Title)
+	mergeCommit := &object.CommitObj{
+		TreeHash:  mergeTreeHash,
+		Parents:   []object.Hash{tgtHash},
+		Author:    mergerName,
+		Timestamp: time.Now().Unix(),
+		Message:   commitMessage,
+	}
+	mergeCommitHash, err := store.Objects.WriteCommit(mergeCommit)
+	if err != nil {
+		return "", false, fmt.Errorf("write merge commit: %w", err)
+	}
+
+	return s.finalizeMerge(ctx, owner, repo, pr, opts, store, mergeCommitHash, srcHash, tgtHash, MergeMethodSquash)
+}
+
+// buildThreeWayMergeTree performs the three-way merge of base, source, and
+// target trees and returns the enriched merge tree hash.  It is shared by the
+// structural and squash strategies.
+func (s *PRService) buildThreeWayMergeTree(
+	ctx context.Context,
+	store *gotstore.RepoStore,
+	baseHash, srcHash, tgtHash object.Hash,
+) (object.Hash, error) {
 	baseCommit, err := store.Objects.ReadCommit(baseHash)
 	if err != nil {
 		return "", fmt.Errorf("read base commit: %w", err)
@@ -441,7 +588,7 @@ func (s *PRService) Merge(ctx context.Context, owner, repo string, pr *models.Pu
 	tgtMap := indexFiles(tgtFiles)
 	paths := collectAllPaths(baseMap, srcMap, tgtMap)
 
-	// Build merged tree entries
+	// Build merged tree entries.
 	mergedEntries := make(map[string]object.Hash, len(paths))
 	conflictedPaths := make([]string, 0, 4)
 	decisions := make([]mergePathDecision, len(paths))
@@ -479,10 +626,11 @@ func (s *PRService) Merge(ctx context.Context, owner, repo string, pr *models.Pu
 	}
 	if len(conflictedPaths) > 0 {
 		sort.Strings(conflictedPaths)
-		return "", &MergeConflictError{Paths: conflictedPaths}
+		mergeConflictErr := &MergeConflictError{Paths: conflictedPaths}
+		return "", apperr.New(apperr.Conflict, mergeConflictErr.Error(), mergeConflictErr)
 	}
 
-	// Build tree from merged entries
+	// Build tree from merged entries.
 	mergeTreeHash, err := buildTreeFromFiles(store.Objects, mergedEntries)
 	if err != nil {
 		return "", fmt.Errorf("build merge tree: %w", err)
@@ -492,30 +640,34 @@ func (s *PRService) Merge(ctx context.Context, owner, repo string, pr *models.Pu
 		return "", fmt.Errorf("enrich merge tree entities: %w", err)
 	}
 
-	// Create merge commit
-	mergeCommit := &object.CommitObj{
-		TreeHash:  mergeTreeHash,
-		Parents:   []object.Hash{tgtHash, srcHash},
-		Author:    mergerName,
-		Timestamp: time.Now().Unix(),
-		Message:   fmt.Sprintf("Merge pull request #%d: %s", pr.Number, pr.Title),
-	}
-	mergeCommitHash, err := store.Objects.WriteCommit(mergeCommit)
-	if err != nil {
-		return "", fmt.Errorf("write merge commit: %w", err)
-	}
+	return mergeTreeHash, nil
+}
 
+// finalizeMerge updates the target branch ref, persists merged PR state to the
+// database (with rollback on failure), indexes lineage/code-intel, and
+// optionally deletes the source branch.  It is the shared post-commit tail for
+// structural, squash, and rebase strategies.
+func (s *PRService) finalizeMerge(
+	ctx context.Context,
+	owner, repo string,
+	pr *models.PullRequest,
+	opts MergeOptions,
+	store *gotstore.RepoStore,
+	mergeCommitHash, srcHash, tgtHash object.Hash,
+	method string,
+) (object.Hash, bool, error) {
 	// Update target branch ref with CAS to avoid clobbering concurrent pushes.
 	if err := updateTargetBranchRef(store, pr.TargetBranch, tgtHash, mergeCommitHash); err != nil {
-		return "", err
+		return "", false, err
 	}
 
-	// Update PR state
+	// Update PR state.
 	mergedPR := *pr
 	now := time.Now()
 	mergedPR.State = models.PullRequestStateMerged
+	mergedPR.IsDraft = false
 	mergedPR.MergeCommit = string(mergeCommitHash)
-	mergedPR.MergeMethod = "structural"
+	mergedPR.MergeMethod = method
 	mergedPR.MergedAt = &now
 	mergedPR.SourceCommit = string(srcHash)
 	mergedPR.TargetCommit = string(tgtHash)
@@ -531,23 +683,106 @@ func (s *PRService) Merge(ctx context.Context, owner, repo string, pr *models.Pu
 			syncErr.Status = PRMergeStateSyncDesynced
 			syncErr.RollbackErr = rollbackErr
 		}
-		return "", syncErr
+		return "", false, syncErr
 	}
 	*pr = mergedPR
 
 	// Keep merge commits aligned with push paths by indexing lineage and code intel.
 	if s.lineageSvc != nil {
 		if err := s.lineageSvc.IndexCommit(ctx, pr.RepoID, store, mergeCommitHash); err != nil {
-			return "", fmt.Errorf("index merge commit lineage: %w", err)
+			return "", false, fmt.Errorf("index merge commit lineage: %w", err)
 		}
 	}
 	if s.codeIntelSvc != nil {
 		if err := s.codeIntelSvc.EnsureCommitIndexed(ctx, pr.RepoID, store, owner+"/"+repo, mergeCommitHash); err != nil {
-			return "", fmt.Errorf("index merge commit codeintel: %w", err)
+			return "", false, fmt.Errorf("index merge commit codeintel: %w", err)
 		}
 	}
 
-	return mergeCommitHash, nil
+	sourceBranchDeleted := false
+	if opts.DeleteSourceBranch {
+		sourceBranchDeleted = deleteSourceBranchAfterMerge(store, pr.SourceBranch, pr.TargetBranch, srcHash)
+	}
+
+	return mergeCommitHash, sourceBranchDeleted, nil
+}
+
+// mergeRebase replays source-branch commits on top of the target branch tip,
+// producing a linear history with no merge commit.  Each source-only commit is
+// re-created with the same tree, message, and author metadata but re-parented
+// onto the evolving target tip.
+func (s *PRService) mergeRebase(
+	ctx context.Context,
+	owner, repo string,
+	pr *models.PullRequest,
+	mergerName string,
+	opts MergeOptions,
+	store *gotstore.RepoStore,
+	srcHash, tgtHash, baseHash object.Hash,
+) (object.Hash, bool, error) {
+	// Collect source-only commits by walking from srcHash back to baseHash,
+	// following only the first parent at each step (linear history).
+	const maxRebaseCommits = 500
+	var sourceCommits []object.Hash
+	cur := srcHash
+	for cur != baseHash {
+		sourceCommits = append(sourceCommits, cur)
+		if len(sourceCommits) > maxRebaseCommits {
+			return "", false, fmt.Errorf("rebase: source branch has more than %d commits above the merge base; use structural merge instead", maxRebaseCommits)
+		}
+		commit, err := store.Objects.ReadCommit(cur)
+		if err != nil {
+			return "", false, fmt.Errorf("rebase: read commit %s: %w", cur, err)
+		}
+		if len(commit.Parents) == 0 {
+			return "", false, fmt.Errorf("rebase: reached root commit without finding merge base")
+		}
+		cur = commit.Parents[0]
+	}
+
+	if len(sourceCommits) == 0 {
+		return "", false, fmt.Errorf("rebase: no commits to replay (source and target share the same tip)")
+	}
+
+	// Reverse so we replay oldest-first.
+	for i, j := 0, len(sourceCommits)-1; i < j; i, j = i+1, j-1 {
+		sourceCommits[i], sourceCommits[j] = sourceCommits[j], sourceCommits[i]
+	}
+
+	// Replay each commit on top of the target tip.
+	tip := tgtHash
+	var lastRebasedHash object.Hash
+	for _, commitHash := range sourceCommits {
+		original, err := store.Objects.ReadCommit(commitHash)
+		if err != nil {
+			return "", false, fmt.Errorf("rebase: read commit %s: %w", commitHash, err)
+		}
+
+		// Enrich the tree with entity metadata so the rebased commits stay
+		// consistent with structural merge / push-path expectations.
+		enrichedTree, err := enrichTreeWithEntities(store.Objects, original.TreeHash, "")
+		if err != nil {
+			return "", false, fmt.Errorf("rebase: enrich tree for %s: %w", commitHash, err)
+		}
+
+		rebased := &object.CommitObj{
+			TreeHash:           enrichedTree,
+			Parents:            []object.Hash{tip},
+			Author:             original.Author,
+			Timestamp:          original.Timestamp,
+			AuthorTimezone:     original.AuthorTimezone,
+			Committer:          mergerName,
+			CommitterTimestamp: time.Now().Unix(),
+			Message:            original.Message,
+		}
+		lastRebasedHash, err = store.Objects.WriteCommit(rebased)
+		if err != nil {
+			return "", false, fmt.Errorf("rebase: write rebased commit: %w", err)
+		}
+		tip = lastRebasedHash
+	}
+
+	return s.finalizeMerge(ctx, owner, repo, pr, opts, store, tip, srcHash, tgtHash, MergeMethodRebase)
 }
 
 func updateTargetBranchRef(store *gotstore.RepoStore, branch string, expectedOld, newHash object.Hash) error {
@@ -564,6 +799,19 @@ func updateTargetBranchRef(store *gotstore.RepoStore, branch string, expectedOld
 		return fmt.Errorf("update ref: %w", err)
 	}
 	return nil
+}
+
+func deleteSourceBranchAfterMerge(store *gotstore.RepoStore, sourceBranch, targetBranch string, expectedHead object.Hash) bool {
+	sourceBranch = strings.TrimSpace(sourceBranch)
+	targetBranch = strings.TrimSpace(targetBranch)
+	if sourceBranch == "" || sourceBranch == targetBranch || expectedHead == "" {
+		return false
+	}
+	refName := "heads/" + sourceBranch
+	if err := store.Refs.Update(refName, &expectedHead, nil); err != nil {
+		return false
+	}
+	return true
 }
 
 func (s *PRService) findMergeBaseCached(ctx context.Context, repoID int64, store *object.Store, left, right object.Hash) (object.Hash, error) {
@@ -974,6 +1222,45 @@ func (s *PRService) CreateReview(ctx context.Context, r *models.PRReview) error 
 func (s *PRService) ListReviews(ctx context.Context, prID int64, page, perPage int) ([]models.PRReview, error) {
 	limit, offset := normalizePage(page, perPage, 50, 200)
 	return s.db.ListPRReviewsPage(ctx, prID, limit, offset)
+}
+
+func (s *PRService) DismissReview(ctx context.Context, prID, reviewID, dismissedByUserID int64, reason string) error {
+	return s.db.DismissPRReview(ctx, prID, reviewID, dismissedByUserID, strings.TrimSpace(reason), time.Now().UTC())
+}
+
+// DismissStaleReviews dismisses all undismissed "approved" reviews on open PRs
+// whose source branch matches the given branch. This is called after a push
+// updates a branch ref so that stale approvals do not persist.
+func (s *PRService) DismissStaleReviews(ctx context.Context, repoID int64, sourceBranch string) error {
+	prs, err := s.db.ListPullRequests(ctx, repoID, models.PullRequestStateOpen)
+	if err != nil {
+		return fmt.Errorf("list open PRs: %w", err)
+	}
+	now := time.Now().UTC()
+	for i := range prs {
+		if prs[i].SourceBranch != sourceBranch {
+			continue
+		}
+		n, err := s.db.DismissApprovedReviewsByPRID(ctx, prs[i].ID, "new commits pushed", now)
+		if err != nil {
+			slog.Error("dismiss stale reviews",
+				"error", err,
+				"repo_id", repoID,
+				"pr_number", prs[i].Number,
+				"source_branch", sourceBranch,
+			)
+			continue
+		}
+		if n > 0 {
+			slog.Info("dismissed stale reviews",
+				"repo_id", repoID,
+				"pr_number", prs[i].Number,
+				"source_branch", sourceBranch,
+				"dismissed_count", n,
+			)
+		}
+	}
+	return nil
 }
 
 func normalizePage(page, perPage, defaultPerPage, maxPerPage int) (limit, offset int) {

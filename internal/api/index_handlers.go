@@ -35,11 +35,7 @@ func (s *Server) handleGetIndexStatus(w http.ResponseWriter, r *http.Request) {
 
 	commitHash, err := s.browseSvc.ResolveRef(r.Context(), r.PathValue("owner"), r.PathValue("repo"), ref)
 	if err != nil {
-		if strings.Contains(err.Error(), "ref not found") {
-			jsonError(w, "ref not found", http.StatusNotFound)
-			return
-		}
-		jsonError(w, "internal error", http.StatusInternalServerError)
+		writeAppErr(w, err)
 		return
 	}
 

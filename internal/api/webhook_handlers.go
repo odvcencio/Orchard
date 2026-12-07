@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"strings"
 	"time"
@@ -30,7 +31,7 @@ type webhookResponse struct {
 }
 
 func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -58,7 +59,8 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 		Active: active,
 	}
 	if err := s.webhookSvc.CreateWebhook(r.Context(), hook); err != nil {
-		jsonError(w, err.Error(), http.StatusBadRequest)
+		slog.Error("create webhook", "error", err)
+		jsonError(w, "bad request", http.StatusBadRequest)
 		return
 	}
 
@@ -66,7 +68,7 @@ func (s *Server) handleCreateWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, false)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -85,7 +87,7 @@ func (s *Server) handleListWebhooks(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleGetWebhook(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, false)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -107,7 +109,7 @@ func (s *Server) handleGetWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -124,7 +126,7 @@ func (s *Server) handleDeleteWebhook(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, false)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -151,7 +153,7 @@ func (s *Server) handleListWebhookDeliveries(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleRedeliverWebhookDelivery(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -170,14 +172,15 @@ func (s *Server) handleRedeliverWebhookDelivery(w http.ResponseWriter, r *http.R
 			jsonError(w, "delivery not found", http.StatusNotFound)
 			return
 		}
-		jsonError(w, err.Error(), http.StatusBadGateway)
+		slog.Error("redeliver webhook", "error", err)
+		jsonError(w, "delivery failed", http.StatusBadGateway)
 		return
 	}
 	jsonResponse(w, http.StatusOK, delivery)
 }
 
 func (s *Server) handlePingWebhook(w http.ResponseWriter, r *http.Request) {
-	repo, ok := s.authorizeRepoRequest(w, r, true)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionManageSettings)
 	if !ok {
 		return
 	}
@@ -192,7 +195,8 @@ func (s *Server) handlePingWebhook(w http.ResponseWriter, r *http.Request) {
 			jsonError(w, "webhook not found", http.StatusNotFound)
 			return
 		}
-		jsonError(w, err.Error(), http.StatusBadGateway)
+		slog.Error("ping webhook", "error", err)
+		jsonError(w, "delivery failed", http.StatusBadGateway)
 		return
 	}
 	jsonResponse(w, http.StatusOK, delivery)

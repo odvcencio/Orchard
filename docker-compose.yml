@@ -1,31 +1,45 @@
-services:
-  frontend:
-    build:
-      context: ./frontend
-      dockerfile: Dockerfile
-      args:
-        ORCHARD_API_URL: http://orchard:3000
-    ports:
-      - "3001:3000"
-    environment:
-      NEXT_PUBLIC_API_URL: http://orchard:3000
-    depends_on:
-      orchard:
-        condition: service_started
-    restart: unless-stopped
+# Orchard Docker Compose (single Go binary + PostgreSQL)
+# Quick start:
+#   cp .env.example .env
+#   docker compose up -d --build
+#
+# Prefer zero-dependency SQLite without Postgres?
+#   docker run --rm -p 3000:3000 \
+#     -e ORCHARD_JWT_SECRET="$(openssl rand -hex 32)" \
+#     -e ORCHARD_DB_DRIVER=sqlite \
+#     -e ORCHARD_DB_DSN=/data/orchard.db \
+#     -e ORCHARD_STORAGE_PATH=/data/repos \
+#     -v orchard-data:/data \
+#     ghcr.io/odvcencio/orchard:latest
 
+services:
   orchard:
-    build: .
+    build:
+      context: .
     ports:
-      - "3002:3000"
+      - "${ORCHARD_PORT:-3000}:3000"
+      # Uncomment if ORCHARD_SSH_PORT=2222 is enabled:
+      # - "2222:2222"
     environment:
       ORCHARD_DB_DRIVER: postgres
-      ORCHARD_DB_DSN: postgres://orchard:orchard@postgres:5432/orchard?sslmode=disable
+      ORCHARD_DB_DSN: postgres://${POSTGRES_USER:-orchard}:${POSTGRES_PASSWORD:-orchard}@postgres:5432/${POSTGRES_DB:-orchard}?sslmode=disable
       ORCHARD_STORAGE_PATH: /data/repos
-      # Local/dev fallback secret satisfies startup validation.
+      # Override ORCHARD_JWT_SECRET in .env before exposing beyond localhost.
       ORCHARD_JWT_SECRET: ${ORCHARD_JWT_SECRET:-dev-jwt-secret-change-this}
-      ORCHARD_CORS_ALLOW_ORIGINS: http://localhost:3001
-      ORCHARD_WEBAUTHN_ORIGIN: http://localhost:3001
+      ORCHARD_BASE_URL: ${ORCHARD_BASE_URL:-http://localhost:3000}
+      ORCHARD_WEBAUTHN_ORIGIN: ${ORCHARD_WEBAUTHN_ORIGIN:-http://localhost:3000}
+      ORCHARD_WEBAUTHN_RPID: ${ORCHARD_WEBAUTHN_RPID:-localhost}
+      # Optional OAuth / OIDC providers (passed through from .env when set)
+      ORCHARD_OAUTH_GITHUB_CLIENT_ID: ${ORCHARD_OAUTH_GITHUB_CLIENT_ID:-}
+      ORCHARD_OAUTH_GITHUB_CLIENT_SECRET: ${ORCHARD_OAUTH_GITHUB_CLIENT_SECRET:-}
+      ORCHARD_OAUTH_GOOGLE_CLIENT_ID: ${ORCHARD_OAUTH_GOOGLE_CLIENT_ID:-}
+      ORCHARD_OAUTH_GOOGLE_CLIENT_SECRET: ${ORCHARD_OAUTH_GOOGLE_CLIENT_SECRET:-}
+      ORCHARD_OAUTH_GITLAB_CLIENT_ID: ${ORCHARD_OAUTH_GITLAB_CLIENT_ID:-}
+      ORCHARD_OAUTH_GITLAB_CLIENT_SECRET: ${ORCHARD_OAUTH_GITLAB_CLIENT_SECRET:-}
+      ORCHARD_OAUTH_OIDC_NAME: ${ORCHARD_OAUTH_OIDC_NAME:-}
+      ORCHARD_OAUTH_OIDC_ISSUER: ${ORCHARD_OAUTH_OIDC_ISSUER:-}
+      ORCHARD_OAUTH_OIDC_CLIENT_ID: ${ORCHARD_OAUTH_OIDC_CLIENT_ID:-}
+      ORCHARD_OAUTH_OIDC_CLIENT_SECRET: ${ORCHARD_OAUTH_OIDC_CLIENT_SECRET:-}
     volumes:
       - repo-data:/data/repos
     depends_on:
@@ -36,13 +50,13 @@ services:
   postgres:
     image: postgres:16-alpine
     environment:
-      POSTGRES_USER: orchard
-      POSTGRES_PASSWORD: orchard
-      POSTGRES_DB: orchard
+      POSTGRES_USER: ${POSTGRES_USER:-orchard}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-orchard}
+      POSTGRES_DB: ${POSTGRES_DB:-orchard}
     volumes:
       - pg-data:/var/lib/postgresql/data
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U orchard"]
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-orchard}"]
       interval: 5s
       timeout: 5s
       retries: 5

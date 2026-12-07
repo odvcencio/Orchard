@@ -37,6 +37,18 @@ func TestHighlightPythonSource(t *testing.T) {
 	}
 }
 
+func TestHighlightArbiterSource(t *testing.T) {
+	svc := NewHighlightService()
+	result := svc.Highlight("policy.arb", []byte("rule AllowRelease priority 1 {\n  when { repo.owner == \"alice\" }\n  then EnableRelease {}\n}\n"))
+
+	if result.Language != "arbiter" {
+		t.Fatalf("language = %q, want %q", result.Language, "arbiter")
+	}
+	if len(result.Highlights) == 0 {
+		t.Fatal("expected non-empty highlights for Arbiter source")
+	}
+}
+
 func TestHighlightGoTestSource(t *testing.T) {
 	svc := NewHighlightService()
 	result := svc.Highlight("main_test.go", []byte("package main\n\nfunc TestMain(t *testing.T) {}\n"))

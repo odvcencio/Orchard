@@ -176,15 +176,17 @@ func TestCreateRepoInitializeWithReadmeCreatesMainCommit(t *testing.T) {
 	if treeResp.StatusCode != http.StatusOK {
 		t.Fatalf("tree status = %d, want %d", treeResp.StatusCode, http.StatusOK)
 	}
-	var entries []struct {
-		Name  string `json:"name"`
-		IsDir bool   `json:"is_dir"`
+	var treeData struct {
+		Entries []struct {
+			Name  string `json:"name"`
+			IsDir bool   `json:"is_dir"`
+		} `json:"entries"`
 	}
-	if err := json.NewDecoder(treeResp.Body).Decode(&entries); err != nil {
+	if err := json.NewDecoder(treeResp.Body).Decode(&treeData); err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) == 0 || entries[0].Name != "README.md" {
-		t.Fatalf("expected README.md in root tree, got %+v", entries)
+	if len(treeData.Entries) == 0 || treeData.Entries[0].Name != "README.md" {
+		t.Fatalf("expected README.md in root tree, got %+v", treeData.Entries)
 	}
 }
 
@@ -214,12 +216,14 @@ func TestEmptyRepoTreeMainReturnsEmptyList(t *testing.T) {
 	if treeResp.StatusCode != http.StatusOK {
 		t.Fatalf("tree status = %d, want %d", treeResp.StatusCode, http.StatusOK)
 	}
-	var entries []map[string]any
-	if err := json.NewDecoder(treeResp.Body).Decode(&entries); err != nil {
+	var emptyTree struct {
+		Entries []map[string]any `json:"entries"`
+	}
+	if err := json.NewDecoder(treeResp.Body).Decode(&emptyTree); err != nil {
 		t.Fatal(err)
 	}
-	if len(entries) != 0 {
-		t.Fatalf("expected empty tree entries, got %+v", entries)
+	if len(emptyTree.Entries) != 0 {
+		t.Fatalf("expected empty tree entries, got %+v", emptyTree.Entries)
 	}
 }
 

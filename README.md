@@ -1,133 +1,125 @@
-# orchard
+# Orchard
 
-AI-first code hosting with structural diffs, structural merge preview, entity lineage, and built-in code intelligence.
+**Open-source structural code hosting built for humans and coding agents** — compiled as a single static Go binary with zero Node.js runtime.
 
-Contributor workflow: see [CONTRIBUTING.md](CONTRIBUTING.md).
+Hosted at [orchard.m31labs.dev](https://orchard.m31labs.dev) · MIT Licensed · Self-host in 60 seconds.
 
-## Stack provenance
+---
 
-- [graft](https://github.com/odvcencio/graft): structural VCS client — object model, merge engine, and entity-aware CLI.
-- [gotreesitter](https://github.com/odvcencio/gotreesitter): pure-Go parser/runtime powering entity extraction and syntax intelligence.
-- [gts-suite](https://github.com/odvcencio/gts-suite): structural indexing and analysis tooling consumed by orchard services.
+## Why Orchard?
 
-## Architecture
+Git hosts treat code as plain lines of text. Orchard understands **functions, types, methods, and call graphs** natively — while staying 100% compatible with standard `git` and automatic GitHub push mirrors.
 
-Two services:
+- **Entity-Aware Diffs, Merges & Blame**: Parallel edits to different functions in the same file merge with zero line conflicts. Cross-file refactors track move+edit lineage instead of red/green noise.
+- **PR Impact Analysis & Duplicate Detection**: Every pull request surfaces downstream callers affected by signature changes, near-duplicate helpers, and interactive 3D call graphs.
+- **Semantic Search, AST Grep & Token-Budgeted Context Packing**: Find code by meaning or AST structure, and pack the exact functions and callers needed for reviews or coding agents.
+- **36 Built-in MCP Tools & Multi-Agent Relay**: Connect Claude Code, Cursor, or Codex directly via `orchard mcp` and coordinate concurrent agents with live branch leases and a speculative merge queue.
+- **`.graftowners` & Post-Quantum Security**: Assign code ownership to individual functions and types, enforce dead-code/lint/signed-commit merge gates, and verify NIST FIPS 204 Hybrid ML-DSA-65 + Ed25519 signatures.
+- **Dynamic Custom Language Highlighting**: Drop a `grammar.json`, `grammar.js`, `tree-sitter.json`, or `*.blob` anywhere in a repo and Orchard compiles, highlights, and caches your bespoke language on the first view (206+ built-in languages included).
+- **Git-Native + Automatic GitHub Push Mirrors**: Push with standard `git` or `graft`, and mirror automatically out to GitHub on every commit.
 
-| Service | Port | Role |
-|---------|------|------|
-| `orchard` | 3000 | Go API + graft protocol server |
-| `frontend` | 3001 | Next.js 15 web UI |
+---
 
-## Quick start (Docker)
+## Self-Host in 60 Seconds
+
+### Single Binary (Zero Dependencies, SQLite)
+
+```bash
+git clone https://github.com/odvcencio/Orchard.git
+cd Orchard
+go build -o orchard ./cmd/orchard
+
+ORCHARD_JWT_SECRET="$(openssl rand -hex 32)" \
+ORCHARD_BASE_URL="http://localhost:3000" \
+./orchard serve
+```
+
+Open `http://localhost:3000`. SQLite migrations run automatically on startup.
+
+### Docker Compose (PostgreSQL)
 
 ```bash
 cp .env.example .env
-docker compose up --build
+# Set ORCHARD_JWT_SECRET and optional OAuth/Passkey settings in .env
+docker compose up -d --build
 ```
 
-Open `http://localhost:3001`.
+### YAML Config
 
-The API is at `http://localhost:3000`. Default compose settings enable passwordless auth flows (magic link, passkey, SSH) and set a dev JWT secret that passes boot validation (`>=16` chars and not `change-me-in-production`). Change these values before any shared deployment.
-
-## Isolated validation (container sandbox, memory-capped)
-
-Use this when validating unstable gotreesitter/graft changes so parser regressions cannot OOM your main stack.
-
-- Starts a separate stack on:
-  - API: `http://127.0.0.1:3110`
-  - Web: `http://127.0.0.1:3111`
-- Runs services with CPU/memory limits via `docker-compose.validate.yml`.
-- Uses separate persistent data volume (`validate-repo-data`).
-
-Commands:
+Copy [`orchard.example.yaml`](orchard.example.yaml) to `orchard.yaml` and run:
 
 ```bash
-# build + start isolated stack
-make validate-up
-
-# run end-to-end smoke checks:
-# register -> create repo -> git push/clone -> diff/semver/entities -> compare page
-make validate-smoke
-
-# one-shot bring-up + smoke
-make validate-all
-
-# inspect / teardown
-make validate-ps
-make validate-logs
-make validate-down
+./orchard serve --config orchard.yaml
 ```
 
-Reset isolated data fully:
+All features are unlocked in self-hosted mode by default — no license server, no telemetry, no per-agent seat tax.
+
+---
+
+## Use Orchard with Standard Git (and Mirror to GitHub)
+
+Every repository speaks **both** standard Git Smart HTTP/SSH and the Graft protocol:
 
 ```bash
-./scripts/validate-isolated.sh down --volumes
+# Push any existing Git repo straight to Orchard
+git remote add orchard https://orchard.m31labs.dev/git/you/your-repo.git
+git push orchard --all
+git push orchard --tags
 ```
 
-Note: if frontend image build cannot reach Google Fonts in your Docker network, the script still runs API-only isolation and smoke checks on `:3110`.
+Want Orchard as your primary forge while keeping GitHub in sync? Add a **Push Mirror** in **Repository Settings → Push Mirrors** and every commit, merge, and tag pushed to Orchard mirrors automatically to GitHub.
 
-## Requirements
+---
 
-- Go 1.25+
-- Node.js 22+ and npm (frontend)
+## Connect Coding Agents (MCP)
 
-## CI checks
+Orchard ships with **36 built-in MCP tools** (`orchard_semantic_search`, `orchard_context_pack`, `orchard_call_graph`, `orchard_impact_analysis`, `orchard_grep`, `orchard_entity_edit`, `orchard_pr_intelligence`, `orchard_coord_status`, and full PR/issue/commit tools):
 
-- Backend unit/integration tests: `go test ./...`
-- Backend vulnerability scan: `govulncheck ./...`
-- Frontend lint/build: `cd frontend && npm run lint && npm run build`
-- Postgres migration smoke test: `go run ./cmd/orchard migrate` (run twice for idempotency)
-
-## Quick start (local)
-
-Run the API and frontend in separate terminals:
-
-```bash
-# Terminal 1 — API
-ORCHARD_JWT_SECRET=dev-jwt-secret-change-this \
-ORCHARD_CORS_ALLOW_ORIGINS=http://localhost:3001 \
-ORCHARD_WEBAUTHN_ORIGIN=http://localhost:3001 \
-go run ./cmd/orchard serve
-
-# Terminal 2 — frontend dev server
-cd frontend && npm ci && npm run dev
+```json
+{
+  "mcpServers": {
+    "orchard": {
+      "command": "orchard",
+      "args": ["mcp"],
+      "env": {
+        "ORCHARD_URL": "https://orchard.m31labs.dev",
+        "ORCHARD_TOKEN": "your-scoped-agent-token"
+      }
+    }
+  }
+}
 ```
 
-Open `http://localhost:3001`. The dev server proxies API calls to port 3000.
+---
 
-## Environment variables
+## Architecture & Stack
 
-All runtime env vars use the `ORCHARD_` prefix; legacy `GOTHUB_` names are no longer read.
+One static Go binary (`orchard`) serves every surface on port `3000` (with optional SSH on `ORCHARD_SSH_PORT`):
 
-### Core
+| Surface | Path | Role |
+|---------|------|------|
+| Web UI | `/`, `/explore`, `/search`, `/pricing`, `/docs/*`, `/{owner}/{repo}/*` | In-process GoSX SSR + interactive 3D call graphs (zero Node.js) |
+| REST API | `/api/v1/*` | Auth, OAuth/OIDC, Passkeys, repos, semantic search, PR intelligence, mirrors, grammars |
+| Git Smart HTTP | `/git/{owner}/{repo}/*` | Standard Git clone, fetch, and push interoperability |
+| Graft Protocol | `/graft/{owner}/{repo}/*` | Entity-native sync, coordination feeds, and structural indexes |
+| MCP Server | `orchard mcp` | Stdio MCP server exposing 36 structural code intelligence and forge tools |
 
-- `ORCHARD_HOST`: bind host (default `0.0.0.0`)
-- `ORCHARD_PORT`: bind port (default `3000`)
-- `ORCHARD_DB_DRIVER`: `sqlite` or `postgres` (default `sqlite`)
-- `ORCHARD_DB_DSN`: DB DSN/file path
-- `ORCHARD_STORAGE_PATH`: repository storage root
-- `ORCHARD_JWT_SECRET`: JWT signing secret (required; at least 16 chars)
-- `ORCHARD_REQUIRE_VERIFIED_EMAIL`: require magic-link email verification before write actions (`true`/`false`)
-- `ORCHARD_REQUIRE_PASSKEY_ENROLLMENT`: require at least one registered passkey before write actions (`true`/`false`)
-- `ORCHARD_ENABLE_ORGANIZATIONS`: enable organization APIs/routes (default `false`)
-- `ORCHARD_BOOTSTRAP_SSH_TOKEN`: optional signing secret that enables first-key SSH bootstrap token minting (`POST /api/v1/auth/ssh/bootstrap/token`) and validation (`POST /api/v1/auth/ssh/bootstrap`)
+Built on:
+- [**Graft v0.13.1**](https://github.com/odvcencio/graft) — entity-native object model, structural merge, coordination feeds, and ML-DSA-65 PQC signing
+- [**gotreesitter**](https://github.com/odvcencio/gotreesitter) — 206+ pure-Go parsers and dynamic in-repo grammar compilation (`grammargen`)
+- [**Canopy v0.19.0**](https://github.com/odvcencio/canopy) — structural indexing, cross-file call graphs, hybrid semantic search, and context packing
+- [**GoSX v0.62.0**](https://m31labs.dev/gosx) — typed pure-Go SSR web framework and 3D graph rendering
 
-### Auth/WebAuthn
+---
 
-- `ORCHARD_WEBAUTHN_ORIGIN`: RP origin (for passkeys)
-- `ORCHARD_WEBAUTHN_RPID`: RP ID (for passkeys)
-- Magic-link and SSH auth do not require extra environment variables in local/dev mode.
-- First-key SSH bootstrap for headless agents can be enabled with `ORCHARD_BOOTSTRAP_SSH_TOKEN`.
-- Bootstrap tokens are short-lived and minted per request by authenticated users via `POST /api/v1/auth/ssh/bootstrap/token`.
+## Development & Verification
 
-## Development notes
-
-- Orchard uses passwordless auth flows (magic link, passkey, SSH).
-- Magic-link auth is available in local/dev mode without external email delivery (token returned/logged for dev flows).
-- Passkeys require properly configured origin/RP ID and browser support. For local UI on `http://localhost:3001`, set `ORCHARD_WEBAUTHN_ORIGIN=http://localhost:3001`.
-- The frontend dev server (`npm run dev`) runs on port 3001 and expects the API on port 3000. Set `ORCHARD_CORS_ALLOW_ORIGINS=http://localhost:3001` on the API when running locally.
-- Syntax highlighting and entity extraction are computed server-side and returned inline from the blob API.
+- **Requirements**: Go 1.26+ (zero Node.js / npm required)
+- **Contributor workflow**: see [CONTRIBUTING.md](CONTRIBUTING.md)
+- **Vet & `.gsx` check**: `make check`
+- **Full test suite**: `TMPDIR=/tmp go test -race ./...`
+- **Static binary build**: `CGO_ENABLED=0 go build ./cmd/orchard`
+- **Vulnerability scan**: `govulncheck ./...`
 
 ## License
 

@@ -57,12 +57,18 @@ func NewSmartHTTPHandler(
 		indexLineage: indexLineage,
 	}
 	hooks := githttp.Hooks{
-		Authorize: authorizeWithRepoIDString(authorize, getStore),
+		Authorize: authorizeWithRepoIDString(authorize, backend.openStore),
 	}
 	return &SmartHTTPHandler{
 		handler: githttp.NewHandler(backend, hooks),
 		backend: backend,
 	}
+}
+
+// SetStoreOpenerWithContext registers a context-aware store opener so tenant
+// metadata on the request context propagates into RepoService.OpenStore.
+func (h *SmartHTTPHandler) SetStoreOpenerWithContext(fn func(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error)) {
+	h.backend.getStoreCtx = fn
 }
 
 // SetRefUpdateValidator registers a callback that validates each ref update
@@ -136,6 +142,21 @@ func gotTypeToPackType(t object.ObjectType) int {
 
 // convertGotToGitData converts a Graft object's data to git format.
 func convertGotToGitData(gotHash object.Hash, objType object.ObjectType, data []byte, store *object.Store, ctx context.Context, db database.DB, repoID int64) ([]byte, error) {
+	return convertGotToGitDataWithStore(nil, gotHash, objType, data, store, ctx, db, repoID)
+}
+
+// convertGotToGitDataWithStore converts a Graft object to Git bytes, returning
+// preserved canonical raw Git object bytes when available (preserving signed
+// commits, shallow boundary commits, extra headers, and mode-only trees).
+func convertGotToGitDataWithStore(repoStore *gotstore.RepoStore, gotHash object.Hash, objType object.ObjectType, data []byte, store *object.Store, ctx context.Context, db database.DB, repoID int64) ([]byte, error) {
+	if repoStore != nil && objType != object.TypeBlob && db != nil && gotHash != "" {
+		if gitHash, err := db.GetGitHash(ctx, repoID, string(gotHash)); err == nil && gitHash != "" {
+			gitType := packTypeToString(gotTypeToPackType(objType))
+			if raw, ok := readRawGitObject(repoStore, gitType, gitHash); ok {
+				return raw, nil
+			}
+		}
+	}
 	switch objType {
 	case object.TypeBlob:
 		return data, nil

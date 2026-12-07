@@ -19,10 +19,24 @@ import (
 // delegating all protocol logic to grafthttp.Handler.
 type Handler struct {
 	getStore      func(owner, repo string) (*gotstore.RepoStore, error)
+	getStoreCtx   func(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error)
 	authorize     func(r *http.Request, owner, repo string, write bool) (int, error)
 	indexCommit   func(ctx context.Context, owner, repo string, commitHash object.Hash) error
 	validateRef   func(ctx context.Context, owner, repo, refName string, oldHash, newHash object.Hash) error
 	postRefUpdate func(ctx context.Context, owner, repo, refName string, newHash object.Hash)
+}
+
+// SetStoreOpenerWithContext registers a context-aware store opener so tenant
+// metadata on the request context propagates into RepoService.OpenStore.
+func (h *Handler) SetStoreOpenerWithContext(fn func(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error)) {
+	h.getStoreCtx = fn
+}
+
+func (h *Handler) openStore(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error) {
+	if h.getStoreCtx != nil {
+		return h.getStoreCtx(ctx, owner, repo)
+	}
+	return h.getStore(owner, repo)
 }
 
 // NewHandler constructs an adapter Handler.
@@ -57,7 +71,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 	innerMux := http.NewServeMux()
 
 	// lazyStore opens repos lazily from context; no pre-open in the forward handler.
-	lazyStore := &ownerRepoStore{getStore: h.getStore}
+	lazyStore := &ownerRepoStore{open: h.openStore}
 
 	inner := grafthttp.NewHandler(
 		lazyStore,
@@ -73,7 +87,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 					// exists.  If it does, upgrade to 403 to avoid leaking repo
 					// existence information to unauthorized callers.
 					if status == http.StatusNotFound {
-						if rs, err := h.getStore(owner, repo); err == nil && rs != nil {
+						if rs, err := h.openStore(r.Context(), owner, repo); err == nil && rs != nil {
 							status = http.StatusForbidden
 							authErr = errors.New(http.StatusText(http.StatusForbidden))
 						}
@@ -152,7 +166,7 @@ const syntheticRepoID = int64(1)
 // ownerRepoStore implements grafthttp.Store.  It reads owner/repo from the
 // request context and opens the corresponding RepoStore on demand.
 type ownerRepoStore struct {
-	getStore func(owner, repo string) (*gotstore.RepoStore, error)
+	open func(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error)
 }
 
 func (s *ownerRepoStore) OpenStore(ctx context.Context, _ int64) (grafthttp.ObjectStore, grafthttp.RefStore, error) {
@@ -160,7 +174,7 @@ func (s *ownerRepoStore) OpenStore(ctx context.Context, _ int64) (grafthttp.Obje
 	if owner == "" || repo == "" {
 		return nil, nil, fmt.Errorf("repository not found")
 	}
-	rs, err := s.getStore(owner, repo)
+	rs, err := s.open(ctx, owner, repo)
 	if err != nil {
 		return nil, nil, err
 	}

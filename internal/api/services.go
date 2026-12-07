@@ -42,9 +42,18 @@ func BuildServices(db database.DB, repoSvc *service.RepoService, opts ServerOpti
 	prSvc := service.NewPRService(db, repoSvc, browseSvc)
 	issueSvc := service.NewIssueService(db)
 	webhookSvc := service.NewWebhookService(db)
+	if opts.AllowPrivateOutbound {
+		webhookSvc.SetAllowPrivateOutbound(true)
+	}
 	_ = webhookSvc.InitPQCKey(filepath.Join(repoSvc.StoragePath(), ".orchard_webhook_pqc.pem"))
-	webhookWorker := service.NewWebhookWorker(db)
+	webhookWorker := service.NewWebhookWorkerWithService(db, webhookSvc)
 	pushMirrorSvc := service.NewPushMirrorService(db, repoSvc)
+	if opts.MirrorEncryptionKey != "" {
+		pushMirrorSvc.SetEncryptionSecret(opts.MirrorEncryptionKey)
+	}
+	if opts.AllowPrivateOutbound {
+		pushMirrorSvc.SetAllowPrivateOutbound(true)
+	}
 	notifySvc := service.NewNotificationService(db)
 	codeIntelSvc := service.NewCodeIntelService(db, repoSvc, browseSvc)
 	opJobStore := service.NewOpJobStore(10 * time.Minute)

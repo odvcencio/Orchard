@@ -73,7 +73,7 @@ func (s *CodeIntelService) SearchSymbols(ctx context.Context, owner, repo, ref, 
 	}
 
 	// Fallback: use semantic index in memory/object-store when DB-backed symbol rows are unavailable.
-	idx, err := s.BuildIndex(ctx, owner, repo, ref)
+	idx, err := s.BuildIndex(ctx, owner, repo, string(commitHash))
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +89,7 @@ func (s *CodeIntelService) ensureEntityIndexForCommit(ctx context.Context, owner
 		return nil
 	}
 
-	idx, err := s.BuildIndex(ctx, owner, repo, ref)
+	idx, err := s.BuildIndex(ctx, owner, repo, string(commitHash))
 	if err != nil {
 		return err
 	}

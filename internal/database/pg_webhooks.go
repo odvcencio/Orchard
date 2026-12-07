@@ -168,12 +168,22 @@ func (p *PostgresDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time)
 	}
 	defer tx.Rollback()
 
+	staleBefore := now.Add(-webhookJobLeaseTimeout)
+
+	_, _ = tx.ExecContext(ctx,
+		`UPDATE webhook_delivery_jobs
+		 SET status = 'failed', last_error = 'worker lease expired', completed_at = $1, updated_at = NOW()
+		 WHERE status = 'in_progress' AND started_at IS NOT NULL AND started_at <= $2 AND attempt_count >= max_attempts`,
+		now, staleBefore,
+	)
+
 	job := &models.WebhookDeliveryJob{}
 	err = tx.QueryRowContext(ctx,
 		`WITH next_job AS (
 			 SELECT id
 			 FROM webhook_delivery_jobs
-			 WHERE status = 'queued' AND next_attempt_at <= $1
+			 WHERE (status = 'queued' AND next_attempt_at <= $1)
+			    OR (status = 'in_progress' AND started_at IS NOT NULL AND started_at <= $2 AND attempt_count < max_attempts)
 			 ORDER BY next_attempt_at, id
 			 FOR UPDATE SKIP LOCKED
 			 LIMIT 1
@@ -183,7 +193,7 @@ func (p *PostgresDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time)
 		 FROM next_job
 		 WHERE j.id = next_job.id
 		 RETURNING j.id, j.repo_id, j.webhook_id, j.tenant_id, j.event, j.delivery_uid, j.request_body, j.redelivery_of_id, j.status, j.attempt_count, j.max_attempts, j.last_error, j.next_attempt_at, j.created_at, j.updated_at, j.started_at, j.completed_at`,
-		now,
+		now, staleBefore,
 	).Scan(
 		&job.ID,
 		&job.RepoID,

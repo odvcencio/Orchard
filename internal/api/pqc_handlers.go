@@ -12,6 +12,7 @@ import (
 
 type pqcPostureResponse struct {
 	Status                string   `json:"status"`
+	TLSTermination        string   `json:"tls_termination"`
 	TLSKEM                string   `json:"tls_kem"`
 	TLSMinVersion         string   `json:"tls_min_version"`
 	CommitSigAlgorithm    string   `json:"commit_signing_algorithm"`
@@ -23,16 +24,26 @@ type pqcPostureResponse struct {
 }
 
 func (s *Server) buildPQCPosture(r *http.Request) pqcPostureResponse {
+	tlsTermination := "reverse-proxy"
+	tlsKEM := "delegated-to-proxy"
+	tlsMinVersion := "delegated-to-proxy"
+	standards := []string{
+		"NIST FIPS 204 (ML-DSA-65 + Ed25519 Hybrid Signatures)",
+	}
+	if s.tlsEnabled {
+		tlsTermination = "orchard-native"
+		tlsKEM = "X25519MLKEM768"
+		tlsMinVersion = "TLS 1.3"
+		standards = append([]string{"NIST FIPS 203 (ML-KEM-768 + X25519 Hybrid TLS 1.3)"}, standards...)
+	}
 	resp := pqcPostureResponse{
 		Status:             "active",
-		TLSKEM:             "X25519MLKEM768",
-		TLSMinVersion:      "TLS 1.3",
+		TLSTermination:     tlsTermination,
+		TLSKEM:             tlsKEM,
+		TLSMinVersion:      tlsMinVersion,
 		CommitSigAlgorithm: pqc.HybridAlgorithm,
 		WebhookSigHeader:   "X-Orchard-Signature-PQC",
-		Standards: []string{
-			"NIST FIPS 203 (ML-KEM-768 + X25519 Hybrid TLS 1.3)",
-			"NIST FIPS 204 (ML-DSA-65 + Ed25519 Hybrid Signatures)",
-		},
+		Standards:          standards,
 	}
 	if s.webhookSvc != nil {
 		resp.WebhookPQCPublicKey = s.webhookSvc.PQCPublicKeyLine()

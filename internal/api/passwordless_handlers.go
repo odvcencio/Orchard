@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-webauthn/webauthn/protocol"
@@ -103,6 +104,11 @@ func (s *Server) handleRequestMagicLink(w http.ResponseWriter, r *http.Request) 
 
 	email := strings.TrimSpace(strings.ToLower(user.Email))
 
+	if !s.emailSvc.Enabled() && s.magicLinkSink == nil {
+		jsonError(w, "magic link sign-in requires email delivery to be configured", http.StatusServiceUnavailable)
+		return
+	}
+
 	token, _, err := s.issueMagicLinkToken(r.Context(), user)
 	if err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
@@ -113,11 +119,11 @@ func (s *Server) handleRequestMagicLink(w http.ResponseWriter, r *http.Request) 
 		loginURL := fmt.Sprintf("%s/login?token=%s", s.baseURL, token)
 		if err := s.emailSvc.MagicLink(r.Context(), email, loginURL); err != nil {
 			slog.Error("send magic link email", "error", err, "email", email)
-			// Fall through — expose token so login still works.
+			jsonError(w, "failed to deliver magic link email", http.StatusServiceUnavailable)
+			return
 		}
-	} else {
-		// No email transport: expose token so dev/test environments can complete the flow.
-		resp["token"] = token
+	} else if s.magicLinkSink != nil {
+		s.magicLinkSink(email, token)
 	}
 	slog.Info("magic link issued", "user_id", user.ID, "email", email)
 	jsonResponse(w, http.StatusOK, resp)
@@ -719,6 +725,10 @@ func (s *Server) handleFinishWebAuthnLogin(w http.ResponseWriter, r *http.Reques
 			jsonError(w, "invalid or expired session", http.StatusUnauthorized)
 			return
 		}
+		if !consumeDiscoverableChallenge(disc.SessionData.Challenge, disc.ExpiresAt) {
+			jsonError(w, "passkey challenge already used", http.StatusUnauthorized)
+			return
+		}
 		var resolvedUser *models.User
 		handler := func(rawID, userHandle []byte) (webauthn.User, error) {
 			var u *models.User
@@ -788,7 +798,9 @@ func (s *Server) handleFinishWebAuthnLogin(w http.ResponseWriter, r *http.Reques
 		DataJSON:     string(credRaw),
 		LastUsedAt:   &now,
 	}); err != nil {
-		slog.Warn("update webauthn credential", "error", err, "user_id", user.ID)
+		slog.Error("update webauthn credential", "error", err, "user_id", user.ID)
+		jsonError(w, "failed to persist passkey state", http.StatusInternalServerError)
+		return
 	}
 
 	jwtToken, err := s.issueUserSessionToken(r.Context(), user)
@@ -807,6 +819,26 @@ func (s *Server) handleFinishWebAuthnLogin(w http.ResponseWriter, r *http.Reques
 
 	setSessionCookie(w, jwtToken, int(userSessionTTL.Seconds()))
 	jsonResponse(w, http.StatusOK, tokenResponse{Token: jwtToken, User: user})
+}
+
+var consumedDiscoverableChallenges sync.Map
+
+// consumeDiscoverableChallenge enforces atomic one-time consumption of a
+// discoverable WebAuthn challenge nonce and opportunistically prunes expired entries.
+func consumeDiscoverableChallenge(challenge string, expiresAt int64) bool {
+	key := strings.TrimSpace(challenge)
+	if key == "" {
+		return false
+	}
+	now := time.Now().Unix()
+	consumedDiscoverableChallenges.Range(func(k, v any) bool {
+		if exp, ok := v.(int64); ok && exp < now {
+			consumedDiscoverableChallenges.Delete(k)
+		}
+		return true
+	})
+	_, loaded := consumedDiscoverableChallenges.LoadOrStore(key, expiresAt)
+	return !loaded
 }
 
 type webAuthnUser struct {

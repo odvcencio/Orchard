@@ -692,8 +692,14 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 		refTargets[u.Name] = target
 	}
 
-	applied := make(map[string]string, len(updates))
-	var appliedUpdates []RefUpdate
+	// Pre-flight validation across every update in the batch before mutating any
+	// ref so policy or stale-CAS errors never leave earlier refs partially applied.
+	type preparedUpdate struct {
+		item        refUpdateItem
+		currentHash object.Hash
+		newHash     object.Hash
+	}
+	prepared := make([]preparedUpdate, 0, len(updates))
 	for _, u := range updates {
 		currentHash, err := refsStore.Get(u.Name)
 		if err != nil {
@@ -702,6 +708,10 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			currentHash = ""
+		}
+		if u.Old != nil && currentHash != object.Hash(*u.Old) {
+			writeJSONError(w, "ref_conflict", "stale old hash", fmt.Sprintf("expected %s, got %s", *u.Old, currentHash), http.StatusConflict)
+			return
 		}
 		newHash := object.Hash("")
 		if u.New != nil && *u.New != "" {
@@ -713,7 +723,17 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		prepared = append(prepared, preparedUpdate{
+			item:        u,
+			currentHash: currentHash,
+			newHash:     newHash,
+		})
+	}
 
+	applied := make(map[string]string, len(prepared))
+	var appliedUpdates []RefUpdate
+	for _, pu := range prepared {
+		u := pu.item
 		var expectedOld *object.Hash
 		if u.Old != nil {
 			oldHash := object.Hash(*u.Old)
@@ -721,6 +741,9 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 		}
 		if u.New == nil || *u.New == "" {
 			if err := refsStore.Update(u.Name, expectedOld, nil); err != nil {
+				if h.hooks.OnRefsUpdated != nil && len(appliedUpdates) > 0 {
+					_ = h.hooks.OnRefsUpdated(r.Context(), repoID, appliedUpdates)
+				}
 				var mismatch *RefCASMismatchError
 				if errors.As(err, &mismatch) {
 					expected := ""
@@ -734,11 +757,14 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			applied[u.Name] = ""
-			appliedUpdates = append(appliedUpdates, RefUpdate{Name: u.Name, Old: currentHash, New: ""})
+			appliedUpdates = append(appliedUpdates, RefUpdate{Name: u.Name, Old: pu.currentHash, New: ""})
 			continue
 		}
-		target := refTargets[u.Name]
+		target := pu.newHash
 		if err := refsStore.Update(u.Name, expectedOld, &target); err != nil {
+			if h.hooks.OnRefsUpdated != nil && len(appliedUpdates) > 0 {
+				_ = h.hooks.OnRefsUpdated(r.Context(), repoID, appliedUpdates)
+			}
 			var mismatch *RefCASMismatchError
 			if errors.As(err, &mismatch) {
 				expected := ""
@@ -752,7 +778,7 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		applied[u.Name] = string(target)
-		appliedUpdates = append(appliedUpdates, RefUpdate{Name: u.Name, Old: currentHash, New: target})
+		appliedUpdates = append(appliedUpdates, RefUpdate{Name: u.Name, Old: pu.currentHash, New: target})
 	}
 
 	if h.hooks.OnRefsUpdated != nil && len(appliedUpdates) > 0 {

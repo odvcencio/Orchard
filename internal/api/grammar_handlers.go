@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/odvcencio/orchard/internal/auth"
 	"github.com/odvcencio/orchard/internal/service"
 )
 
@@ -33,7 +34,14 @@ func (s *Server) handleListGrammars(w http.ResponseWriter, r *http.Request) {
 
 	var dynamic []*service.GrammarRegistration
 	if s.grammarRegistry != nil {
-		dynamic = s.grammarRegistry.ListAllRegistrations()
+		for _, reg := range s.grammarRegistry.ListAllRegistrations() {
+			if reg == nil {
+				continue
+			}
+			if s.canReadGrammarRegistration(r, reg) {
+				dynamic = append(dynamic, reg)
+			}
+		}
 	}
 	if dynamic == nil {
 		dynamic = []*service.GrammarRegistration{}
@@ -45,6 +53,25 @@ func (s *Server) handleListGrammars(w http.ResponseWriter, r *http.Request) {
 		"dynamic":       dynamic,
 		"builtins":      builtins,
 	})
+}
+
+func (s *Server) canReadGrammarRegistration(r *http.Request, reg *service.GrammarRegistration) bool {
+	if reg == nil || s.repoSvc == nil {
+		return false
+	}
+	repo, err := s.repoSvc.Get(r.Context(), reg.Owner, reg.Repo)
+	if err != nil || repo == nil {
+		return false
+	}
+	if !repo.IsPrivate {
+		return true
+	}
+	claims := auth.GetClaims(r.Context())
+	if claims == nil || claims.UserID <= 0 || !claims.CanAccessRepo(repo.ID) {
+		return false
+	}
+	ok, err := s.userHasRepoPermission(r.Context(), repo, claims.UserID, repoActionRead)
+	return err == nil && ok
 }
 
 // POST /api/v1/repos/{owner}/{repo}/grammar-rescan

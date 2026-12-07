@@ -156,6 +156,8 @@ func (s *SQLiteDB) EnqueueWebhookDeliveryJob(ctx context.Context, job *models.We
 	).Scan(&job.CreatedAt, &job.UpdatedAt)
 }
 
+const webhookJobLeaseTimeout = 10 * time.Minute
+
 func (s *SQLiteDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time) (*models.WebhookDeliveryJob, error) {
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
@@ -163,14 +165,25 @@ func (s *SQLiteDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time) (
 	}
 	defer tx.Rollback()
 
+	staleBefore := now.Add(-webhookJobLeaseTimeout)
+
+	// Mark expired in-progress deliveries that already exhausted max_attempts as failed.
+	_, _ = tx.ExecContext(ctx,
+		`UPDATE webhook_delivery_jobs
+		 SET status = 'failed', last_error = 'worker lease expired', completed_at = ?, updated_at = CURRENT_TIMESTAMP
+		 WHERE status = 'in_progress' AND started_at IS NOT NULL AND started_at <= ? AND attempt_count >= max_attempts`,
+		now, staleBefore,
+	)
+
 	job := &models.WebhookDeliveryJob{}
 	err = tx.QueryRowContext(ctx,
 		`SELECT id, repo_id, webhook_id, event, delivery_uid, request_body, redelivery_of_id, status, attempt_count, max_attempts, last_error, next_attempt_at, created_at, updated_at, started_at, completed_at
 		 FROM webhook_delivery_jobs
-		 WHERE status = 'queued' AND next_attempt_at <= ?
+		 WHERE (status = 'queued' AND next_attempt_at <= ?)
+		    OR (status = 'in_progress' AND started_at IS NOT NULL AND started_at <= ? AND attempt_count < max_attempts)
 		 ORDER BY next_attempt_at, id
 		 LIMIT 1`,
-		now,
+		now, staleBefore,
 	).Scan(
 		&job.ID,
 		&job.RepoID,
@@ -199,9 +212,10 @@ func (s *SQLiteDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time) (
 	res, err := tx.ExecContext(ctx,
 		`UPDATE webhook_delivery_jobs
 		 SET status = 'in_progress', started_at = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = 'queued'`,
+		 WHERE id = ? AND (status = 'queued' OR (status = 'in_progress' AND started_at IS NOT NULL AND started_at <= ?))`,
 		now,
 		job.ID,
+		staleBefore,
 	)
 	if err != nil {
 		return nil, err

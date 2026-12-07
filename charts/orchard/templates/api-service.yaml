@@ -11,5 +11,11 @@ spec:
       targetPort: http
       protocol: TCP
       name: http
+    {{- if .Values.ssh.enabled }}
+    - port: {{ .Values.ssh.port | default 2222 }}
+      targetPort: ssh
+      protocol: TCP
+      name: ssh
+    {{- end }}
   selector:
     {{- include "orchard.api.selectorLabels" . | nindent 4 }}

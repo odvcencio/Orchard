@@ -136,6 +136,7 @@ func cmdServe(args []string) {
 	if cfg.Launch.HostedMode {
 		defaultBaseURL = "https://orchard.m31labs.dev"
 	}
+	tlsEnabled := strings.TrimSpace(cfg.Server.TLSCertPath) != "" && strings.TrimSpace(cfg.Server.TLSKeyPath) != ""
 	serverOpts := api.ServerOptions{
 		EnableAsyncIndexing:      envBoolDefault("ORCHARD_ENABLE_ASYNC_INDEXING", true),
 		IndexWorkerCount:         envInt("ORCHARD_INDEX_WORKER_COUNT", 2),
@@ -143,7 +144,7 @@ func cmdServe(args []string) {
 		EnableAdminHealth:        envBool("ORCHARD_ENABLE_ADMIN_HEALTH"),
 		EnablePprof:              envBool("ORCHARD_ENABLE_PPROF"),
 		AdminAllowedCIDRs:        parseAdminCIDRs("ORCHARD_ADMIN_ALLOWED_CIDRS"),
-		CORSAllowedOrigins:       parseCSVEnv("ORCHARD_CORS_ALLOW_ORIGINS"),
+		CORSAllowedOrigins:       cfg.Server.CORSAllowedOrigins,
 		TrustedProxyCIDRs:        trustedProxyCIDRs(cfg),
 		EnableTenantContext:      cfg.Tenancy.Enabled,
 		TenantHeader:             cfg.Tenancy.Header,
@@ -161,13 +162,16 @@ func cmdServe(args []string) {
 		BootstrapSSHToken:        strings.TrimSpace(os.Getenv("ORCHARD_BOOTSTRAP_SSH_TOKEN")),
 		PolarWebhookSecret:       strings.TrimSpace(os.Getenv("ORCHARD_POLAR_WEBHOOK_SECRET")),
 		PolarProductIDs:          parseCSVEnv("ORCHARD_POLAR_PRIVATE_REPO_PRODUCT_IDS"),
-		ResendAPIKey:             os.Getenv("RESEND_API_KEY"),
+		ResendAPIKey:             envStringDefault("ORCHARD_RESEND_API_KEY", os.Getenv("RESEND_API_KEY")),
 		EmailFromAddress:         os.Getenv("ORCHARD_EMAIL_FROM"),
+		MirrorEncryptionKey:      envStringDefault("ORCHARD_MIRROR_ENCRYPTION_KEY", cfg.Auth.JWTSecret),
+		AllowPrivateOutbound:     envBool("ORCHARD_ALLOW_PRIVATE_OUTBOUND"),
 		BaseURL:                  envStringDefault("ORCHARD_BASE_URL", defaultBaseURL),
 		GitSSHEnabled:            cfg.Server.SSHPort > 0,
 		GitSSHAdvertisedHost:     gitSSHAdvertisedHost(cfg, configuredBaseURL),
 		GitSSHAdvertisedPort:     gitSSHAdvertisedPort(cfg),
 		GitSSHUser:               gitSSHUser(cfg),
+		TLSEnabled:               tlsEnabled,
 	}
 	server := api.NewServerWithOptions(db, authSvc, repoSvc, serverOpts)
 	workerCtx, workerCancel := context.WithCancel(context.Background())
@@ -179,13 +183,11 @@ func cmdServe(args []string) {
 	defer server.StopBackgroundWorkersNow()
 
 	httpServer := &http.Server{
-		Addr:         cfg.Addr(),
-		Handler:      server,
-		ReadTimeout:  30 * time.Second,
-		WriteTimeout: 60 * time.Second,
-		IdleTimeout:  120 * time.Second,
+		Addr:              cfg.Addr(),
+		Handler:           server,
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
-	tlsEnabled := strings.TrimSpace(cfg.Server.TLSCertPath) != "" && strings.TrimSpace(cfg.Server.TLSKeyPath) != ""
 	if tlsEnabled {
 		httpServer.TLSConfig = pqc.NewTLSConfig()
 	}

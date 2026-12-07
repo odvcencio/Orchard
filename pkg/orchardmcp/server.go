@@ -70,7 +70,7 @@ func RunStdio(svc *Service, in io.Reader, out io.Writer, log io.Writer) error {
 
 func (s *server) run() error {
 	for {
-		msg, err := s.readMessage()
+		msg, useContentLength, err := s.readMessage()
 		if err != nil {
 			if err == io.EOF {
 				return nil
@@ -83,7 +83,7 @@ func (s *server) run() error {
 			s.writeResponse(rpcResponse{
 				JSONRPC: "2.0",
 				Error:   &rpcError{Code: -32700, Message: "parse error"},
-			})
+			}, useContentLength)
 			continue
 		}
 
@@ -102,7 +102,7 @@ func (s *server) run() error {
 		} else {
 			resp.Result = result
 		}
-		s.writeResponse(resp)
+		s.writeResponse(resp, useContentLength)
 	}
 }
 
@@ -163,47 +163,56 @@ func (s *server) handleRequest(req rpcRequest) (any, *rpcError) {
 	}
 }
 
-func (s *server) readMessage() ([]byte, error) {
+func (s *server) readMessage() ([]byte, bool, error) {
+	const maxMessageSize = 10 << 20 // 10MB
 	for {
 		line, err := s.reader.ReadString('\n')
-		if err != nil {
-			return nil, err
+		if err != nil && !(err == io.EOF && strings.TrimSpace(line) != "") {
+			return nil, false, err
 		}
 		line = strings.TrimSpace(line)
 		if line == "" {
+			if err == io.EOF {
+				return nil, false, io.EOF
+			}
 			continue
 		}
-		if !strings.HasPrefix(line, "Content-Length:") {
+		if len(line) > maxMessageSize {
+			return nil, false, fmt.Errorf("message exceeds %d byte limit", maxMessageSize)
+		}
+		if line[0] == '{' || line[0] == '[' {
+			return []byte(line), false, nil
+		}
+		if !strings.HasPrefix(strings.ToLower(line), "content-length:") {
 			continue
 		}
-		sizeStr := strings.TrimSpace(strings.TrimPrefix(line, "Content-Length:"))
+		sizeStr := strings.TrimSpace(line[len("content-length:"):])
 		size, err := strconv.Atoi(sizeStr)
 		if err != nil {
-			return nil, fmt.Errorf("invalid content-length: %s", sizeStr)
+			return nil, true, fmt.Errorf("invalid content-length: %s", sizeStr)
 		}
 		// Read until blank line separator.
 		for {
 			sep, err := s.reader.ReadString('\n')
 			if err != nil {
-				return nil, err
+				return nil, true, err
 			}
 			if strings.TrimSpace(sep) == "" {
 				break
 			}
 		}
-		const maxMessageSize = 10 << 20 // 10MB
 		if size <= 0 || size > maxMessageSize {
-			return nil, fmt.Errorf("invalid message size: %d (max %d)", size, maxMessageSize)
+			return nil, true, fmt.Errorf("invalid message size: %d (max %d)", size, maxMessageSize)
 		}
 		body := make([]byte, size)
 		if _, err := io.ReadFull(s.reader, body); err != nil {
-			return nil, err
+			return nil, true, err
 		}
-		return body, nil
+		return body, true, nil
 	}
 }
 
-func (s *server) writeResponse(resp rpcResponse) {
+func (s *server) writeResponse(resp rpcResponse, useContentLength bool) {
 	data, err := json.Marshal(resp)
 	if err != nil {
 		fmt.Fprintf(s.log, "marshal error: %v\n", err)
@@ -211,5 +220,9 @@ func (s *server) writeResponse(resp rpcResponse) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	fmt.Fprintf(s.writer, "Content-Length: %d\r\n\r\n%s", len(data), data)
+	if useContentLength {
+		fmt.Fprintf(s.writer, "Content-Length: %d\r\n\r\n%s", len(data), data)
+		return
+	}
+	fmt.Fprintf(s.writer, "%s\n", data)
 }

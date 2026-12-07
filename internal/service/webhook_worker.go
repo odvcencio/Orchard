@@ -15,10 +15,20 @@ import (
 type WebhookWorker struct {
 	db     database.DB
 	client *http.Client
+	svc    *WebhookService
 }
 
 func NewWebhookWorker(db database.DB) *WebhookWorker {
 	return &WebhookWorker{db: db, client: &http.Client{Timeout: 10 * time.Second}}
+}
+
+// NewWebhookWorkerWithService shares an initialized WebhookService (including its PQC signing key).
+func NewWebhookWorkerWithService(db database.DB, svc *WebhookService) *WebhookWorker {
+	client := &http.Client{Timeout: 10 * time.Second}
+	if svc != nil && svc.client != nil {
+		client = svc.client
+	}
+	return &WebhookWorker{db: db, client: client, svc: svc}
 }
 
 func (w *WebhookWorker) ProcessNextDeliveryJob(ctx context.Context) (bool, error) {
@@ -45,7 +55,10 @@ func (w *WebhookWorker) processClaimedDeliveryJob(ctx context.Context, job *mode
 		return
 	}
 
-	svc := &WebhookService{db: w.db, client: w.client}
+	svc := w.svc
+	if svc == nil {
+		svc = &WebhookService{db: w.db, client: w.client}
+	}
 	attempt := job.AttemptCount + 1
 	_, err = svc.deliverAttempt(jobCtx, hook, job.Event, []byte(job.RequestBody), job.DeliveryUID, attempt, job.RedeliveryOfID)
 	if err == nil {

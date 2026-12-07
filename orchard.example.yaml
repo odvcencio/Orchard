@@ -46,9 +46,9 @@ storage:
   path: "data/repos"
 
 auth:
-  # REQUIRED: replace with a strong random secret (>= 16 characters, e.g. `openssl rand -hex 32`)
-  # Or pass via ORCHARD_JWT_SECRET environment variable.
-  jwt_secret: "replace-with-a-strong-random-secret"
+  # REQUIRED: set a strong random secret (>= 16 characters, e.g. `openssl rand -hex 32`)
+  # or pass via ORCHARD_JWT_SECRET environment variable. Startup rejects empty or example placeholders.
+  jwt_secret: ""
   token_duration: "15m"
 
 tenancy:

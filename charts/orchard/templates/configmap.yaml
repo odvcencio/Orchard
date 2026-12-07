@@ -5,15 +5,22 @@ metadata:
   labels:
     {{- include "orchard.labels" . | nindent 4 }}
 data:
+  ORCHARD_MODE: {{ .Values.config.mode | default "self-hosted" | quote }}
+  {{- if .Values.config.baseURL }}
+  ORCHARD_BASE_URL: {{ .Values.config.baseURL | quote }}
+  {{- end }}
   ORCHARD_DB_DRIVER: {{ .Values.config.database.driver | quote }}
   ORCHARD_STORAGE_PATH: "/data/repos"
+  {{- if .Values.ssh.enabled }}
+  ORCHARD_SSH_PORT: {{ .Values.ssh.port | default 2222 | quote }}
+  {{- end }}
   {{- if .Values.config.cors.allowedOrigins }}
   ORCHARD_CORS_ALLOW_ORIGINS: {{ join "," .Values.config.cors.allowedOrigins | quote }}
   {{- end }}
   {{- if .Values.config.launch.releaseAllowedUsers }}
   ORCHARD_RELEASE_ALLOWED_USERS: {{ join "," .Values.config.launch.releaseAllowedUsers | quote }}
   {{- end }}
-  ORCHARD_AUTH_TOKEN_DURATION: {{ .Values.config.auth.tokenDuration | quote }}
+  ORCHARD_TOKEN_DURATION: {{ .Values.config.auth.tokenDuration | quote }}
   {{- if .Values.config.webauthn.origin }}
   ORCHARD_WEBAUTHN_ORIGIN: {{ .Values.config.webauthn.origin | quote }}
   {{- end }}

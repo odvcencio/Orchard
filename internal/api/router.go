@@ -66,6 +66,7 @@ type Server struct {
 	polarProductIDs          map[string]struct{}
 	baseURL                  string
 	emailSvc                 *email.Service
+	magicLinkSink            func(email, token string)
 	clientIPResolver         clientIPResolver
 	tenantContext            tenantContextOptions
 	adminRouteAccess         adminRouteAccess
@@ -78,6 +79,7 @@ type Server struct {
 	gitSSHAdvertisedHost     string
 	gitSSHAdvertisedPort     int
 	gitSSHUser               string
+	tlsEnabled               bool
 	mux                      *http.ServeMux
 	handler                  http.Handler
 }
@@ -109,11 +111,15 @@ type ServerOptions struct {
 	PolarProductIDs          []string
 	ResendAPIKey             string
 	EmailFromAddress         string
+	MagicLinkSink            func(email, token string)
+	MirrorEncryptionKey      string
+	AllowPrivateOutbound     bool
 	BaseURL                  string
 	GitSSHEnabled            bool
 	GitSSHAdvertisedHost     string
 	GitSSHAdvertisedPort     int
 	GitSSHUser               string
+	TLSEnabled               bool
 }
 
 type middlewareFunc func(http.Handler) http.Handler
@@ -203,7 +209,9 @@ func NewServerWithOptions(db database.DB, authSvc *auth.Service, repoSvc *servic
 		gitSSHAdvertisedHost:     strings.TrimSpace(opts.GitSSHAdvertisedHost),
 		gitSSHAdvertisedPort:     opts.GitSSHAdvertisedPort,
 		gitSSHUser:               strings.TrimSpace(opts.GitSSHUser),
+		tlsEnabled:               opts.TLSEnabled,
 		emailSvc:                 emailSvc,
+		magicLinkSink:            opts.MagicLinkSink,
 		clientIPResolver:         clientIPResolver,
 		tenantContext:            newTenantContextOptions(opts.EnableTenantContext, opts.TenantHeader, opts.DefaultTenantID),
 		adminRouteAccess:         newAdminRouteAccess(adminCIDRs, clientIPResolver),
@@ -241,7 +249,7 @@ func (s *Server) buildHandler() http.Handler {
 		func(next http.Handler) http.Handler {
 			return corsMiddleware(s.corsAllowedOrigins, next)
 		},
-		securityHeadersMiddleware,
+		s.securityHeadersMiddleware,
 		func(next http.Handler) http.Handler {
 			return requestRateLimitMiddleware(s.clientIPResolver, s.rateLimiter, next)
 		},
@@ -549,6 +557,7 @@ func (s *Server) routes() {
 	gotProto := gotprotocol.NewHandler(func(owner, repo string) (*gotstore.RepoStore, error) {
 		return s.repoSvc.OpenStore(context.Background(), owner, repo)
 	}, s.authorizeProtocolRepoAccess, indexByRepoName)
+	gotProto.SetStoreOpenerWithContext(s.repoSvc.OpenStore)
 	gotProto.SetRefUpdateValidator(func(ctx context.Context, owner, repo, refName string, oldHash, newHash object.Hash) error {
 		repoModel, err := s.repoSvc.Get(ctx, owner, repo)
 		if err != nil {
@@ -570,7 +579,7 @@ func (s *Server) routes() {
 		}
 		if strings.HasPrefix(refName, "tags/") {
 			if repoModel, err := s.repoSvc.Get(ctx, owner, repo); err == nil {
-				s.pushMirrorSvc.SyncRepoAsync(repoModel.ID, owner, repo)
+				s.pushMirrorSvc.SyncRepoAsyncWithContext(ctx, repoModel.ID, owner, repo)
 			}
 			return
 		}
@@ -597,14 +606,18 @@ func (s *Server) routes() {
 			return s.webhookSvc.EmitPushEvent(taskCtx, repoModel.ID, owner, repo, pusherUsername, pusherUserID, refs)
 		})
 		// Scan for grammar extensions asynchronously.
+		scanBaseCtx := context.Background()
+		if tenantID, ok := database.TenantIDFromContext(ctx); ok {
+			scanBaseCtx = database.WithTenantID(scanBaseCtx, tenantID)
+		}
 		go func() {
 			if s.grammarRegistry != nil {
-				scanCtx, scanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				scanCtx, scanCancel := context.WithTimeout(scanBaseCtx, 30*time.Second)
 				defer scanCancel()
 				s.grammarRegistry.ScanRepo(scanCtx, owner, repo, branch)
 			}
 		}()
-		s.pushMirrorSvc.SyncRepoAsync(repoModel.ID, owner, repo)
+		s.pushMirrorSvc.SyncRepoAsyncWithContext(ctx, repoModel.ID, owner, repo)
 	}
 	gotProto.SetPostRefUpdateHook(postGraftRefUpdate)
 	graftProtoMux := http.NewServeMux()
@@ -631,12 +644,13 @@ func (s *Server) routes() {
 		s.authorizeProtocolRepoAccess,
 		indexByRepoID,
 	)
+	gitHandler.SetStoreOpenerWithContext(s.repoSvc.OpenStore)
 	gitHandler.SetRefUpdateValidator(func(ctx context.Context, owner, repo string, repoID int64, refName string, oldHash, newHash object.Hash) error {
 		return s.validateProtectedRefUpdate(ctx, repoID, refName, oldHash, newHash)
 	})
 	gitHandler.SetPostRefUpdateHook(func(ctx context.Context, owner, repo string, repoID int64, refName string, newHash object.Hash) {
 		if strings.HasPrefix(refName, "tags/") {
-			s.pushMirrorSvc.SyncRepoAsync(repoID, owner, repo)
+			s.pushMirrorSvc.SyncRepoAsyncWithContext(ctx, repoID, owner, repo)
 			return
 		}
 		branch, ok := strings.CutPrefix(refName, "heads/")
@@ -657,14 +671,18 @@ func (s *Server) routes() {
 			return s.webhookSvc.EmitPushEvent(taskCtx, repoID, owner, repo, pusherUsername, pusherUserID, refs)
 		})
 		// Scan for grammar extensions asynchronously.
+		scanBaseCtx := context.Background()
+		if tenantID, ok := database.TenantIDFromContext(ctx); ok {
+			scanBaseCtx = database.WithTenantID(scanBaseCtx, tenantID)
+		}
 		go func() {
 			if s.grammarRegistry != nil {
-				scanCtx, scanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				scanCtx, scanCancel := context.WithTimeout(scanBaseCtx, 30*time.Second)
 				defer scanCancel()
 				s.grammarRegistry.ScanRepo(scanCtx, owner, repo, branch)
 			}
 		}()
-		s.pushMirrorSvc.SyncRepoAsync(repoID, owner, repo)
+		s.pushMirrorSvc.SyncRepoAsyncWithContext(ctx, repoID, owner, repo)
 	})
 	gitHandler.RegisterRoutes(s.mux)
 
@@ -695,8 +713,9 @@ func (s *Server) requireAuth(fn http.HandlerFunc) http.HandlerFunc {
 		// Enforce agent token scopes on non-repo endpoints.
 		// Repo-level endpoints are handled separately by authorizeRepoActionRequest.
 		if claims.IsAgent() {
-			// Repo-scoped tokens must not access account-level endpoints.
-			if claims.IsRepoScoped() {
+			// Repo-scoped tokens must not access account-level endpoints,
+			// but are allowed on repo-level endpoints (verified by authorizeRepoActionRequest).
+			if claims.IsRepoScoped() && (r.PathValue("owner") == "" || r.PathValue("repo") == "") {
 				jsonError(w, "repo-scoped agent token cannot access account-level endpoints", http.StatusForbidden)
 				return
 			}

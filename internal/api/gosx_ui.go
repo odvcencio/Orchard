@@ -78,6 +78,9 @@ func (s *Server) buildGoSXUIHandler() http.Handler {
 			if claims == nil || claims.UserID <= 0 {
 				return nil, false
 			}
+			if !claims.CanAccessRepo(repo.ID) {
+				return nil, false
+			}
 			ok, err := s.userHasRepoPermission(r.Context(), repo, claims.UserID, repoActionRead)
 			if err != nil || !ok {
 				return nil, false
@@ -93,7 +96,31 @@ func (s *Server) buildGoSXUIHandler() http.Handler {
 			if err != nil || repo == nil {
 				return false
 			}
+			if !claims.CanAccessRepo(repo.ID) {
+				return false
+			}
+			if claims.IsAgent() && !claims.HasScope("write") && !claims.HasScope("*") {
+				return false
+			}
 			ok, err := s.userHasRepoPermission(r.Context(), repo, claims.UserID, repoActionPush)
+			return err == nil && ok
+		},
+		CanManageRepo: func(r *http.Request, owner, repoName string) bool {
+			claims := auth.GetClaims(r.Context())
+			if claims == nil || claims.UserID <= 0 || s.repoSvc == nil {
+				return false
+			}
+			repo, err := s.repoSvc.Get(r.Context(), owner, repoName)
+			if err != nil || repo == nil {
+				return false
+			}
+			if !claims.CanAccessRepo(repo.ID) {
+				return false
+			}
+			if claims.IsAgent() && !claims.HasScope("write") && !claims.HasScope("*") {
+				return false
+			}
+			ok, err := s.userHasRepoPermission(r.Context(), repo, claims.UserID, repoActionManageSettings)
 			return err == nil && ok
 		},
 		BillingPlans: func() gosxui.BillingPlansSnapshot {

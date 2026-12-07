@@ -209,6 +209,7 @@ func PushMirrorToRemote(
 	sort.Strings(refNames)
 
 	var updates []mirrorRefUpdate
+	localFullRefs := make(map[string]bool, len(refNames))
 	for _, storageRef := range refNames {
 		gotHash := localRefs[storageRef]
 		if gotHash == "" {
@@ -219,6 +220,7 @@ func PushMirrorToRemote(
 			return PushMirrorStats{}, fmt.Errorf("map ref %s: %w", storageRef, err)
 		}
 		fullRef := advertiseGitRefName(storageRef)
+		localFullRefs[fullRef] = true
 		oldGit := remoteRefs[fullRef]
 		if oldGit == "" {
 			oldGit = gitZeroHash40
@@ -232,6 +234,25 @@ func PushMirrorToRemote(
 			newGitHash: gitHash,
 			newGotHash: gotHash,
 		})
+	}
+
+	// Propagate local branch/tag deletions to remotes that support delete-refs
+	// so mirrors converge instead of keeping deleted branches/tags forever.
+	if remoteCaps["delete-refs"] {
+		var remoteRefNames []string
+		for refName := range remoteRefs {
+			if (strings.HasPrefix(refName, "refs/heads/") || strings.HasPrefix(refName, "refs/tags/")) && !localFullRefs[refName] {
+				remoteRefNames = append(remoteRefNames, refName)
+			}
+		}
+		sort.Strings(remoteRefNames)
+		for _, refName := range remoteRefNames {
+			updates = append(updates, mirrorRefUpdate{
+				refName:    refName,
+				oldGitHash: remoteRefs[refName],
+				newGitHash: gitZeroHash40,
+			})
+		}
 	}
 
 	if len(updates) == 0 {
@@ -264,7 +285,12 @@ func PushMirrorToRemote(
 
 	seenSend := make(map[object.Hash]bool)
 	var toSend []object.Hash
+	hasNonDelete := false
 	for _, u := range updates {
+		if u.newGitHash == gitZeroHash40 || u.newGotHash == "" {
+			continue
+		}
+		hasNonDelete = true
 		objs, err := walkGotObjects(store.Objects, u.newGotHash, func(h object.Hash) bool {
 			return haveSet[h] || seenSend[h]
 		})
@@ -279,28 +305,31 @@ func PushMirrorToRemote(
 		}
 	}
 
+	var packData []byte
 	packObjects := make([]PackfileObject, 0, len(toSend))
-	for _, h := range toSend {
-		objType, data, err := store.Objects.Read(h)
-		if err != nil {
-			return PushMirrorStats{}, fmt.Errorf("read object %s: %w", h, err)
+	if hasNonDelete {
+		for _, h := range toSend {
+			objType, data, err := store.Objects.Read(h)
+			if err != nil {
+				return PushMirrorStats{}, fmt.Errorf("read object %s: %w", h, err)
+			}
+			gitData, err := convertGotToGitDataWithStore(store, h, objType, data, store.Objects, ctx, db, repoID)
+			if err != nil {
+				return PushMirrorStats{}, fmt.Errorf("convert object %s: %w", h, err)
+			}
+			packObjects = append(packObjects, PackfileObject{
+				Type: gotTypeToPackType(objType),
+				Data: gitData,
+			})
 		}
-		gitData, err := convertGotToGitData(h, objType, data, store.Objects, ctx, db, repoID)
+
+		packData, err = BuildPackfile(packObjects)
 		if err != nil {
-			return PushMirrorStats{}, fmt.Errorf("convert object %s: %w", h, err)
+			return PushMirrorStats{}, fmt.Errorf("build packfile: %w", err)
 		}
-		packObjects = append(packObjects, PackfileObject{
-			Type: gotTypeToPackType(objType),
-			Data: gitData,
-		})
 	}
 
-	packData, err := BuildPackfile(packObjects)
-	if err != nil {
-		return PushMirrorStats{}, fmt.Errorf("build packfile: %w", err)
-	}
-
-	// 4. Build git-receive-pack request body: pkt-line commands + flush + packfile.
+	// 4. Build git-receive-pack request body: pkt-line commands + flush + optional packfile.
 	var body bytes.Buffer
 	var reqCaps []string
 	if remoteCaps["report-status"] {
@@ -311,7 +340,9 @@ func PushMirrorToRemote(
 	}
 	reqCaps = append(reqCaps, "agent=orchard-mirror/1.0")
 
+	expectedRefs := make([]string, 0, len(updates))
 	for i, u := range updates {
+		expectedRefs = append(expectedRefs, u.refName)
 		if i == 0 {
 			body.Write(githttp.PktLine(fmt.Sprintf("%s %s %s\x00%s\n", u.oldGitHash, u.newGitHash, u.refName, strings.Join(reqCaps, " "))))
 		} else {
@@ -319,7 +350,9 @@ func PushMirrorToRemote(
 		}
 	}
 	body.Write(githttp.PktFlush())
-	body.Write(packData)
+	if len(packData) > 0 {
+		body.Write(packData)
+	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/git-receive-pack", &body)
 	if err != nil {
@@ -346,7 +379,7 @@ func PushMirrorToRemote(
 		return PushMirrorStats{}, fmt.Errorf("remote rejected push (HTTP %d): %s", resp.StatusCode, strings.TrimSpace(string(respBytes)))
 	}
 
-	if err := parseReceivePackReport(respBytes, remoteCaps["side-band-64k"]); err != nil {
+	if err := parseReceivePackReport(respBytes, remoteCaps["side-band-64k"], remoteCaps["report-status"], expectedRefs); err != nil {
 		return PushMirrorStats{}, err
 	}
 
@@ -416,8 +449,11 @@ func fetchRemoteReceiveRefs(ctx context.Context, client *http.Client, baseURL, a
 	return refs, caps, nil
 }
 
-func parseReceivePackReport(respBytes []byte, sideband bool) error {
+func parseReceivePackReport(respBytes []byte, sideband, reportStatus bool, expectedRefs []string) error {
 	if len(respBytes) == 0 {
+		if reportStatus {
+			return fmt.Errorf("remote returned empty receive-pack status report")
+		}
 		return nil
 	}
 	// If side-band-64k was negotiated, unwrap band 1 (status stream) and collect band 3 errors.
@@ -432,7 +468,7 @@ func parseReceivePackReport(respBytes []byte, sideband bool) error {
 				break
 			}
 			if err != nil {
-				break
+				return fmt.Errorf("truncated sideband receive-pack response: %w", err)
 			}
 			if pkt == nil {
 				continue
@@ -452,32 +488,54 @@ func parseReceivePackReport(respBytes []byte, sideband bool) error {
 		}
 		if band1.Len() > 0 {
 			statusBytes = band1.Bytes()
+		} else if reportStatus {
+			return fmt.Errorf("remote sideband response omitted status channel")
 		}
 	}
 
 	br := bufio.NewReader(bytes.NewReader(statusBytes))
 	var failures []string
+	sawUnpackOK := false
+	ackedRefs := make(map[string]bool, len(expectedRefs))
 	for {
 		pkt, err := githttp.ReadPktLine(br)
 		if err == io.EOF {
 			break
 		}
 		if err != nil {
-			break
+			return fmt.Errorf("malformed receive-pack status report: %w", err)
 		}
 		if pkt == nil {
 			continue
 		}
 		line := strings.TrimSpace(string(pkt))
 		switch {
-		case strings.HasPrefix(line, "unpack ") && line != "unpack ok":
+		case line == "unpack ok":
+			sawUnpackOK = true
+		case strings.HasPrefix(line, "unpack "):
 			failures = append(failures, line)
+		case strings.HasPrefix(line, "ok "):
+			ackedRefs[strings.TrimSpace(strings.TrimPrefix(line, "ok "))] = true
 		case strings.HasPrefix(line, "ng "):
 			failures = append(failures, line)
 		}
 	}
 	if len(failures) > 0 {
 		return fmt.Errorf("remote rejected update: %s", strings.Join(failures, "; "))
+	}
+	if reportStatus {
+		if !sawUnpackOK {
+			return fmt.Errorf("remote status report missing 'unpack ok'")
+		}
+		var missing []string
+		for _, refName := range expectedRefs {
+			if !ackedRefs[refName] {
+				missing = append(missing, refName)
+			}
+		}
+		if len(missing) > 0 {
+			return fmt.Errorf("remote status report missing confirmation for refs: %s", strings.Join(missing, ", "))
+		}
 	}
 	return nil
 }

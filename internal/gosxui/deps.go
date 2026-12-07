@@ -84,6 +84,7 @@ type Deps struct {
 	PQCPublicKey        func() string
 	CanReadRepo         func(r *http.Request, owner, repo string) (*models.Repository, bool)
 	CanWriteRepo        func(r *http.Request, owner, repo string) bool
+	CanManageRepo       func(r *http.Request, owner, repo string) bool
 	CurrentUser         func(r *http.Request) *models.User
 	AuthCapabilities    func() AuthCapabilitiesSnapshot
 	BillingPlans        func() BillingPlansSnapshot

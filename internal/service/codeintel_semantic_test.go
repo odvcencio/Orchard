@@ -74,15 +74,28 @@ func TestSemanticSearchUsesCommittedBodies(t *testing.T) {
 func TestSemanticIndexCacheEvictsLeastRecentlyUsed(t *testing.T) {
 	cache := semanticIndexCache{entries: make(map[semanticCacheKey]semanticCacheEntry)}
 	for i := range semanticCacheCapacity {
-		cache.put(semanticCacheKey{commit: object.Hash(string(rune('a' + i)))}, new(vectorindex.Index))
+		cache.put(semanticCacheKey{commit: object.Hash(string(rune('a' + i)))}, new(vectorindex.Index), 4096)
 	}
 	key := semanticCacheKey{commit: "a"}
 	if cache.get(key) == nil {
 		t.Fatal("missing first index")
 	}
-	cache.put(semanticCacheKey{commit: "new"}, new(vectorindex.Index))
+	cache.put(semanticCacheKey{commit: "new"}, new(vectorindex.Index), 4096)
 	if len(cache.entries) != semanticCacheCapacity || cache.get(key) == nil || cache.get(semanticCacheKey{commit: "b"}) != nil {
 		t.Fatal("cache did not retain the recently accessed index and evict the oldest")
+	}
+}
+
+func TestSemanticIndexCacheEnforcesByteBudget(t *testing.T) {
+	cache := semanticIndexCache{entries: make(map[semanticCacheKey]semanticCacheEntry)}
+	half := int64(semanticCacheMaxBytes/2) + 1
+	cache.put(semanticCacheKey{commit: "c1"}, new(vectorindex.Index), half)
+	cache.put(semanticCacheKey{commit: "c2"}, new(vectorindex.Index), half)
+	if cache.get(semanticCacheKey{commit: "c1"}) != nil {
+		t.Fatal("expected byte-budget eviction of oldest entry c1")
+	}
+	if cache.get(semanticCacheKey{commit: "c2"}) == nil {
+		t.Fatal("expected newer entry c2 to remain cached")
 	}
 }
 

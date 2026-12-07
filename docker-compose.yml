@@ -17,18 +17,33 @@ services:
     build:
       context: .
     ports:
-      - "${ORCHARD_PORT:-3000}:3000"
+      # Bound to loopback by default; change to "${ORCHARD_PORT:-3000}:3000" behind a firewall or reverse proxy.
+      - "127.0.0.1:${ORCHARD_PORT:-3000}:3000"
       # Uncomment if ORCHARD_SSH_PORT=2222 is enabled:
       # - "2222:2222"
     environment:
+      ORCHARD_MODE: ${ORCHARD_MODE:-self-hosted}
       ORCHARD_DB_DRIVER: postgres
       ORCHARD_DB_DSN: postgres://${POSTGRES_USER:-orchard}:${POSTGRES_PASSWORD:-orchard}@postgres:5432/${POSTGRES_DB:-orchard}?sslmode=disable
       ORCHARD_STORAGE_PATH: /data/repos
-      # Override ORCHARD_JWT_SECRET in .env before exposing beyond localhost.
-      ORCHARD_JWT_SECRET: ${ORCHARD_JWT_SECRET:-dev-jwt-secret-change-this}
+      # REQUIRED: generate a strong secret in .env via `openssl rand -hex 32`
+      ORCHARD_JWT_SECRET: ${ORCHARD_JWT_SECRET:?Set ORCHARD_JWT_SECRET (>=16 random chars) in .env}
       ORCHARD_BASE_URL: ${ORCHARD_BASE_URL:-http://localhost:3000}
       ORCHARD_WEBAUTHN_ORIGIN: ${ORCHARD_WEBAUTHN_ORIGIN:-http://localhost:3000}
       ORCHARD_WEBAUTHN_RPID: ${ORCHARD_WEBAUTHN_RPID:-localhost}
+      # Optional email delivery (magic links & notifications)
+      ORCHARD_RESEND_API_KEY: ${ORCHARD_RESEND_API_KEY:-}
+      RESEND_API_KEY: ${RESEND_API_KEY:-}
+      ORCHARD_EMAIL_FROM: ${ORCHARD_EMAIL_FROM:-}
+      # Optional Git/Graft SSH server
+      ORCHARD_SSH_PORT: ${ORCHARD_SSH_PORT:-}
+      ORCHARD_SSH_HOST_KEY_PATH: ${ORCHARD_SSH_HOST_KEY_PATH:-}
+      ORCHARD_SSH_ADVERTISED_HOST: ${ORCHARD_SSH_ADVERTISED_HOST:-}
+      ORCHARD_SSH_ADVERTISED_PORT: ${ORCHARD_SSH_ADVERTISED_PORT:-}
+      ORCHARD_SSH_USER: ${ORCHARD_SSH_USER:-git}
+      # Optional mirror encryption & outbound policy
+      ORCHARD_MIRROR_ENCRYPTION_KEY: ${ORCHARD_MIRROR_ENCRYPTION_KEY:-}
+      ORCHARD_ALLOW_PRIVATE_OUTBOUND: ${ORCHARD_ALLOW_PRIVATE_OUTBOUND:-false}
       # Optional OAuth / OIDC providers (passed through from .env when set)
       ORCHARD_OAUTH_GITHUB_CLIENT_ID: ${ORCHARD_OAUTH_GITHUB_CLIENT_ID:-}
       ORCHARD_OAUTH_GITHUB_CLIENT_SECRET: ${ORCHARD_OAUTH_GITHUB_CLIENT_SECRET:-}

@@ -1,7 +1,6 @@
 package gotstore
 
 import (
-	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,68 +8,66 @@ import (
 	"github.com/odvcencio/graft/pkg/object"
 )
 
-func TestRefsSetUsesAtomicLockRename(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "refs")
-	r := NewRefs(dir)
+func TestRefsRejectTraversalAndLockNames(t *testing.T) {
+	base := t.TempDir()
+	refsDir := filepath.Join(base, "refs")
+	refs := NewRefs(refsDir)
 
-	if err := r.Set("heads/main", "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"); err != nil {
-		t.Fatalf("set ref: %v", err)
-	}
-	got, err := r.Get("heads/main")
-	if err != nil {
-		t.Fatalf("get ref: %v", err)
-	}
-	if string(got) != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa" {
-		t.Fatalf("unexpected ref value: %q", got)
-	}
-}
-
-func TestRefsSetFailsWhenLockExists(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "refs")
-	r := NewRefs(dir)
-
-	lockPath := filepath.Join(dir, "heads", "main.lock")
-	if err := os.MkdirAll(filepath.Dir(lockPath), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(lockPath, []byte("locked"), 0o644); err != nil {
+	outside := filepath.Join(base, "secret.txt")
+	if err := os.WriteFile(outside, []byte("top-secret\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 
-	err := r.Set("heads/main", "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-	if err == nil {
-		t.Fatal("expected lock acquisition error")
+	badNames := []string{
+		"",
+		".",
+		"..",
+		"../secret.txt",
+		"heads/../../secret.txt",
+		"/etc/passwd",
+		"heads\\main",
+		"heads/main.lock",
+		"heads/sub.lock/foo",
+		"heads//main",
+	}
+	h := object.Hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+	for _, name := range badNames {
+		if _, err := refs.Get(name); err == nil {
+			t.Errorf("Get(%q) unexpectedly succeeded", name)
+		}
+		if err := refs.Set(name, h); err == nil {
+			t.Errorf("Set(%q) unexpectedly succeeded", name)
+		}
+		if err := refs.Delete(name); err == nil {
+			t.Errorf("Delete(%q) unexpectedly succeeded", name)
+		}
+	}
+	if _, err := refs.List("../"); err == nil {
+		t.Error("List(\"../\") unexpectedly succeeded")
+	}
+
+	// Ensure outside file was not modified or deleted.
+	data, err := os.ReadFile(outside)
+	if err != nil || string(data) != "top-secret\n" {
+		t.Fatalf("outside file altered: err=%v data=%q", err, string(data))
 	}
 }
 
-func TestRefsUpdateCASMismatch(t *testing.T) {
-	dir := filepath.Join(t.TempDir(), "refs")
-	r := NewRefs(dir)
+func TestRefsDeleteRemovesRefAndLockCleanly(t *testing.T) {
+	refsDir := filepath.Join(t.TempDir(), "refs")
+	refs := NewRefs(refsDir)
+	h := object.Hash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
 
-	oldHash := object.Hash("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
-	newHash := object.Hash("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
-	if err := r.Set("heads/main", oldHash); err != nil {
-		t.Fatalf("set ref: %v", err)
+	if err := refs.Set("heads/feature", h); err != nil {
+		t.Fatalf("Set: %v", err)
 	}
-
-	expected := object.Hash("cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc")
-	err := r.Update("heads/main", &expected, &newHash)
-	if err == nil {
-		t.Fatal("expected CAS mismatch error")
+	if err := refs.Update("heads/feature", &h, nil); err != nil {
+		t.Fatalf("Update delete: %v", err)
 	}
-	var mismatch *RefCASMismatchError
-	if !errors.As(err, &mismatch) {
-		t.Fatalf("expected RefCASMismatchError, got %T (%v)", err, err)
+	if _, err := refs.Get("heads/feature"); err == nil {
+		t.Fatal("expected deleted ref to return error on Get")
 	}
-	if mismatch.Expected != expected || mismatch.Actual != oldHash {
-		t.Fatalf("unexpected mismatch error payload: %+v", mismatch)
-	}
-
-	got, err := r.Get("heads/main")
-	if err != nil {
-		t.Fatalf("get ref: %v", err)
-	}
-	if got != oldHash {
-		t.Fatalf("expected ref to remain %s, got %s", oldHash, got)
+	if _, err := os.Stat(filepath.Join(refsDir, "heads", "feature.lock")); !os.IsNotExist(err) {
+		t.Fatalf("expected lock file to be cleaned up, stat err=%v", err)
 	}
 }

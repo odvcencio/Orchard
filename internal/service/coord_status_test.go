@@ -33,7 +33,7 @@ func TestCoordStatus(t *testing.T) {
 	missing := object.Hash(strings.Repeat("f", 64))
 	expectedRefs := map[string]object.Hash{
 		"coord/feeds/zulu": tip, "coord/feeds/alpha": eventTip, "coord/feeds/no-object": missing,
-		"coord/feeds/_epoch/1": blob, "coord/feeds/stale.lock": tip, "coord/feeds/broken": "invalid",
+		"coord/feeds/_epoch/1": blob, "coord/feeds/broken": "invalid",
 		"coord/integration/release/v1": tip, "coord/integration/main": missing,
 		"heads/main": tip,
 	}
@@ -41,6 +41,9 @@ func TestCoordStatus(t *testing.T) {
 		if err := store.Refs.Set(name, hash); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if err := os.WriteFile(filepath.Join(store.Root(), "refs", "coord", "feeds", "stale.lock"), []byte(string(tip)+"\n"), 0o644); err != nil {
+		t.Fatal(err)
 	}
 	status, err := svc.repoSvc.GetRepoCoordStatus(ctx, "alice", "repo")
 	if err != nil {

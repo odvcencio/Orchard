@@ -12,7 +12,7 @@ func (s *Server) validateProtectedRefUpdate(ctx context.Context, repoID int64, r
 	switch {
 	case strings.HasPrefix(refName, "heads/"):
 		branch := strings.TrimPrefix(refName, "heads/")
-		if branch == "" || newHash == "" {
+		if branch == "" {
 			return nil
 		}
 		reasons, err := s.prSvc.EvaluateBranchUpdateGate(ctx, repoID, branch, oldHash, newHash)

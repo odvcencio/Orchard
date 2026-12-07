@@ -2,6 +2,7 @@ package gosxui
 
 import (
 	"fmt"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -914,6 +915,20 @@ func (u *UI) pageRepoSettings(ctx *server.Context, owner, repoName string) gosx.
 		return errNode
 	}
 	r := ctx.Request
+	canManage := u.deps.CanManageRepo != nil && u.deps.CanManageRepo(r, owner, repoName)
+	if !canManage {
+		if ctx != nil {
+			ctx.SetStatus(http.StatusForbidden)
+		}
+		return u.renderPage(ctx, pageOpts{Title: "Settings · " + owner + "/" + repoName},
+			gosx.Fragment(
+				u.renderRepoBanner(r, repo, "settings"),
+				gosx.El("div", gosx.Attrs(gosx.Attr("class", "container-narrow section")),
+					gsxEmptyState("Settings Access Restricted", "You need repository maintainer or owner permissions to view or modify webhooks, push mirrors, branch protection, and collaborators.", "Back to Repository", "/"+owner+"/"+repoName),
+				),
+			),
+		)
+	}
 	defaultBranch := nonEmpty(repo.DefaultBranch, "main")
 
 	var regs []*service.GrammarRegistration

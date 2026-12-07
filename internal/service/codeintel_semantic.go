@@ -28,8 +28,10 @@ const (
 	DefaultContextBudget     = 4000
 	MaxContextBudget         = 32000
 
-	semanticCacheCapacity = 8
-	contextSemanticTop    = 64
+	semanticCacheCapacity  = 8
+	semanticCacheMaxBytes  = 128 << 20 // 128 MiB estimated source/vector footprint cap
+	semanticBuildMaxActive = 2
+	contextSemanticTop     = 64
 )
 
 type SemanticSearchOptions struct {
@@ -70,19 +72,31 @@ type semanticCacheKey struct {
 
 type semanticCacheEntry struct {
 	index    *vectorindex.Index
+	estBytes int64
 	lastUsed uint64
 }
 
+type semanticInflight struct {
+	done chan struct{}
+	idx  *vectorindex.Index
+	err  error
+}
+
 type semanticIndexCache struct {
-	mu      sync.Mutex
-	clock   uint64
-	entries map[semanticCacheKey]semanticCacheEntry
+	mu         sync.Mutex
+	clock      uint64
+	totalBytes int64
+	entries    map[semanticCacheKey]semanticCacheEntry
+	inflight   map[semanticCacheKey]*semanticInflight
 }
 
 var (
-	hostedSemanticIndexes = semanticIndexCache{entries: make(map[semanticCacheKey]semanticCacheEntry)}
+	hostedSemanticIndexes = semanticIndexCache{
+		entries:  make(map[semanticCacheKey]semanticCacheEntry),
+		inflight: make(map[semanticCacheKey]*semanticInflight),
+	}
 	// Bound temporary source materialization across concurrent cold requests.
-	semanticBuildSlot = make(chan struct{}, 1)
+	semanticBuildSlot = make(chan struct{}, semanticBuildMaxActive)
 )
 
 func (c *semanticIndexCache) get(key semanticCacheKey) *vectorindex.Index {
@@ -98,21 +112,36 @@ func (c *semanticIndexCache) get(key semanticCacheKey) *vectorindex.Index {
 	return entry.index
 }
 
-func (c *semanticIndexCache) put(key semanticCacheKey, index *vectorindex.Index) {
+func (c *semanticIndexCache) put(key semanticCacheKey, index *vectorindex.Index, estBytes int64) {
+	if estBytes < 1024 {
+		estBytes = 1024
+	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if _, exists := c.entries[key]; !exists && len(c.entries) >= semanticCacheCapacity {
+	if prev, exists := c.entries[key]; exists {
+		c.totalBytes -= prev.estBytes
+	}
+	// Evict least-recently-used entries until both count and byte budgets are satisfied.
+	for len(c.entries) > 0 && (len(c.entries) >= semanticCacheCapacity || c.totalBytes+estBytes > semanticCacheMaxBytes) {
 		var oldestKey semanticCacheKey
 		oldestUse := c.clock + 1
 		for candidate, entry := range c.entries {
+			if candidate == key {
+				continue
+			}
 			if entry.lastUsed < oldestUse {
 				oldestKey, oldestUse = candidate, entry.lastUsed
 			}
 		}
+		if oldestUse == c.clock+1 {
+			break
+		}
+		c.totalBytes -= c.entries[oldestKey].estBytes
 		delete(c.entries, oldestKey)
 	}
 	c.clock++
-	c.entries[key] = semanticCacheEntry{index: index, lastUsed: c.clock}
+	c.entries[key] = semanticCacheEntry{index: index, estBytes: estBytes, lastUsed: c.clock}
+	c.totalBytes += estBytes
 }
 
 // SemanticSearch searches committed source using TurboQuant and, by default,
@@ -146,30 +175,63 @@ func (s *CodeIntelService) semanticIndex(ctx context.Context, owner, repo string
 	if cached := hostedSemanticIndexes.get(key); cached != nil {
 		return cached, nil
 	}
+
+	// Coalesce concurrent cold builds for the same (service, owner, repo, commit)
+	// so callers do not serialize or duplicate work for the same repository commit.
+	hostedSemanticIndexes.mu.Lock()
+	if entry, ok := hostedSemanticIndexes.entries[key]; ok {
+		hostedSemanticIndexes.clock++
+		entry.lastUsed = hostedSemanticIndexes.clock
+		hostedSemanticIndexes.entries[key] = entry
+		hostedSemanticIndexes.mu.Unlock()
+		return entry.index, nil
+	}
+	if call, ok := hostedSemanticIndexes.inflight[key]; ok {
+		hostedSemanticIndexes.mu.Unlock()
+		select {
+		case <-call.done:
+			return call.idx, call.err
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &semanticInflight{done: make(chan struct{})}
+	hostedSemanticIndexes.inflight[key] = call
+	hostedSemanticIndexes.mu.Unlock()
+
+	defer func() {
+		hostedSemanticIndexes.mu.Lock()
+		delete(hostedSemanticIndexes.inflight, key)
+		hostedSemanticIndexes.mu.Unlock()
+		close(call.done)
+	}()
+
 	select {
 	case semanticBuildSlot <- struct{}{}:
 		defer func() { <-semanticBuildSlot }()
 	case <-ctx.Done():
-		return nil, ctx.Err()
-	}
-	if cached := hostedSemanticIndexes.get(key); cached != nil {
-		return cached, nil
+		call.err = ctx.Err()
+		return nil, call.err
 	}
 
 	// Pin the Canopy index and source blobs to the same commit.
 	idx, err := s.semanticStructuralIndex(ctx, owner, repo, commit)
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
 	store, blobs, err := s.semanticBlobs(ctx, owner, repo, commit)
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
-	vectors, err := buildHostedVectorIndex(ctx, idx, store, blobs)
+	vectors, estBytes, err := buildHostedVectorIndex(ctx, idx, store, blobs)
 	if err != nil {
+		call.err = err
 		return nil, err
 	}
-	hostedSemanticIndexes.put(key, vectors)
+	hostedSemanticIndexes.put(key, vectors, estBytes)
+	call.idx = vectors
 	return vectors, nil
 }
 
@@ -211,40 +273,48 @@ func (s *CodeIntelService) semanticBlobs(ctx context.Context, owner, repo string
 	return store.Objects, fileEntriesByPath(files), nil
 }
 
-func buildHostedVectorIndex(ctx context.Context, idx *model.Index, store *object.Store, blobs map[string]FileEntry) (*vectorindex.Index, error) {
+func buildHostedVectorIndex(ctx context.Context, idx *model.Index, store *object.Store, blobs map[string]FileEntry) (*vectorindex.Index, int64, error) {
 	// Canopy v0.19 takes a filesystem root. Materialize only indexed files
 	// as regular files in a private directory.
 	dir, err := os.MkdirTemp("", "orchard-semantic-*")
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer os.RemoveAll(dir)
 	root, err := os.OpenRoot(dir)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer root.Close()
 
+	var totalSourceBytes int64
 	for _, file := range idx.Files {
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if !fs.ValidPath(file.Path) || file.Path == "." {
-			return nil, fmt.Errorf("invalid indexed source path %q", file.Path)
+			return nil, 0, fmt.Errorf("invalid indexed source path %q", file.Path)
 		}
 		source, err := readSemanticBlob(store, blobs, file.Path)
 		if err != nil {
-			return nil, err
+			return nil, 0, err
 		}
+		totalSourceBytes += int64(len(source))
 		path := filepath.FromSlash(file.Path)
 		if err := root.MkdirAll(filepath.Dir(path), 0o700); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 		if err := root.WriteFile(path, source, 0o600); err != nil {
-			return nil, err
+			return nil, 0, err
 		}
 	}
-	return vectorindex.BuildFromIndex(idx, dir, vectorindex.BuildOptions{Context: ctx})
+	vectors, err := vectorindex.BuildFromIndex(idx, dir, vectorindex.BuildOptions{Context: ctx})
+	if err != nil {
+		return nil, 0, err
+	}
+	// Estimate memory footprint conservatively (index vectors + quantized metadata ~ 2x source bytes).
+	estBytes := totalSourceBytes*2 + int64(len(idx.Files))*1024
+	return vectors, estBytes, nil
 }
 
 func readSemanticBlob(store *object.Store, blobs map[string]FileEntry, path string) ([]byte, error) {

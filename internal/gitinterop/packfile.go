@@ -35,16 +35,30 @@ func ParsePackfile(r io.Reader) ([]PackfileObject, error) {
 	return ParsePackfileWithBaseResolver(r, nil)
 }
 
+const (
+	maxPackObjectBytes        int64 = 128 << 20 // 128 MiB per inflated object
+	maxPackTotalInflatedBytes int64 = 512 << 20 // 512 MiB total inflated bytes per packfile
+)
+
 // ParsePackfileWithBaseResolver reads a git packfile and returns all objects.
 // If resolver is provided, it can resolve ref-delta base objects by hash when
 // the base object is not included in the current pack.
 func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]PackfileObject, error) {
-	// Read entire packfile into memory for offset-based operations
+	// Read entire packfile into memory for trailer verification and offset-based delta resolution.
 	all, err := io.ReadAll(r)
 	if err != nil {
 		return nil, fmt.Errorf("read packfile: %w", err)
 	}
-	buf := bytes.NewReader(all)
+	if len(all) < 32 {
+		return nil, fmt.Errorf("packfile too short (%d bytes)", len(all))
+	}
+	// Verify trailing 20-byte SHA-1 pack checksum before unpacking any object.
+	expectedChecksum := sha1.Sum(all[:len(all)-20])
+	if !bytes.Equal(expectedChecksum[:], all[len(all)-20:]) {
+		return nil, fmt.Errorf("packfile checksum mismatch")
+	}
+
+	buf := bytes.NewReader(all[:len(all)-20])
 
 	// Header: "PACK" + version(4) + numObjects(4)
 	var header [4]byte
@@ -55,32 +69,61 @@ func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]
 		return nil, fmt.Errorf("invalid packfile magic: %s", header[:])
 	}
 	var version, numObjects uint32
-	binary.Read(buf, binary.BigEndian, &version)
-	binary.Read(buf, binary.BigEndian, &numObjects)
+	if err := binary.Read(buf, binary.BigEndian, &version); err != nil {
+		return nil, fmt.Errorf("read version: %w", err)
+	}
+	if err := binary.Read(buf, binary.BigEndian, &numObjects); err != nil {
+		return nil, fmt.Errorf("read object count: %w", err)
+	}
 	if version != 2 && version != 3 {
 		return nil, fmt.Errorf("unsupported packfile version: %d", version)
 	}
+	const maxPackObjects = 2_000_000
+	if numObjects > maxPackObjects {
+		return nil, fmt.Errorf("packfile object count %d exceeds limit %d", numObjects, maxPackObjects)
+	}
 
-	// Store raw objects by offset for delta resolution
-	objects := make([]PackfileObject, 0, numObjects)
-	objectsByOffset := make(map[int64]*PackfileObject)
+	// Store object indices by offset (and lazily by Git SHA-1 for O(1) REF-delta lookup).
+	initialCap := int(numObjects)
+	if initialCap > 65536 {
+		initialCap = 65536
+	}
+	objects := make([]PackfileObject, 0, initialCap)
+	objectsByOffset := make(map[int64]int, initialCap)
+	var objectsByHash map[string]int
+	var totalInflated int64
+
+	recordObject := func(offset int64, obj PackfileObject) {
+		idx := len(objects)
+		objects = append(objects, obj)
+		objectsByOffset[offset] = idx
+		if objectsByHash != nil {
+			objectsByHash[gitHashRaw(obj.Type, obj.Data)] = idx
+		}
+	}
 
 	for i := uint32(0); i < numObjects; i++ {
-		offset := int64(len(all)) - int64(buf.Len())
+		offset := int64(len(all)-20) - int64(buf.Len())
 		objType, size, err := readPackfileObjHeader(buf)
 		if err != nil {
 			return nil, fmt.Errorf("object %d header: %w", i, err)
 		}
+		if size < 0 || size > maxPackObjectBytes {
+			return nil, fmt.Errorf("object %d size %d exceeds per-object limit", i, size)
+		}
+		remainingBudget := maxPackTotalInflatedBytes - totalInflated
+		if remainingBudget <= 0 || size > remainingBudget {
+			return nil, fmt.Errorf("packfile inflated size exceeds %d byte limit", maxPackTotalInflatedBytes)
+		}
 
 		switch objType {
 		case OBJ_COMMIT, OBJ_TREE, OBJ_BLOB, OBJ_TAG:
-			data, err := readZlib(buf, size)
+			data, err := readZlibBounded(buf, size, remainingBudget)
 			if err != nil {
 				return nil, fmt.Errorf("object %d data: %w", i, err)
 			}
-			obj := PackfileObject{Type: objType, Data: data}
-			objects = append(objects, obj)
-			objectsByOffset[offset] = &objects[len(objects)-1]
+			totalInflated += int64(len(data))
+			recordObject(offset, PackfileObject{Type: objType, Data: data})
 
 		case OBJ_OFS_DELTA:
 			// Read negative offset to base object
@@ -88,22 +131,22 @@ func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]
 			if err != nil {
 				return nil, fmt.Errorf("object %d ofs-delta offset: %w", i, err)
 			}
-			deltaData, err := readZlib(buf, size)
+			deltaData, err := readZlibBounded(buf, size, remainingBudget)
 			if err != nil {
 				return nil, fmt.Errorf("object %d delta data: %w", i, err)
 			}
 			absOffset := offset - baseOffset
-			base, ok := objectsByOffset[absOffset]
+			baseIdx, ok := objectsByOffset[absOffset]
 			if !ok {
 				return nil, fmt.Errorf("object %d: base object at offset %d not found", i, absOffset)
 			}
-			resolved, err := applyDelta(base.Data, deltaData)
+			base := objects[baseIdx]
+			resolved, err := applyDeltaBounded(base.Data, deltaData, maxPackTotalInflatedBytes-totalInflated)
 			if err != nil {
 				return nil, fmt.Errorf("object %d: apply delta: %w", i, err)
 			}
-			obj := PackfileObject{Type: base.Type, Data: resolved}
-			objects = append(objects, obj)
-			objectsByOffset[offset] = &objects[len(objects)-1]
+			totalInflated += int64(len(resolved))
+			recordObject(offset, PackfileObject{Type: base.Type, Data: resolved})
 
 		case OBJ_REF_DELTA:
 			// Read 20-byte base object hash
@@ -111,19 +154,21 @@ func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]
 			if _, err := io.ReadFull(buf, baseHash[:]); err != nil {
 				return nil, fmt.Errorf("object %d ref-delta hash: %w", i, err)
 			}
-			deltaData, err := readZlib(buf, size)
+			deltaData, err := readZlibBounded(buf, size, remainingBudget)
 			if err != nil {
 				return nil, fmt.Errorf("object %d delta data: %w", i, err)
 			}
-			// Find base by hash — scan all existing objects
+			if objectsByHash == nil {
+				objectsByHash = make(map[string]int, len(objects)+16)
+				for j := range objects {
+					objectsByHash[gitHashRaw(objects[j].Type, objects[j].Data)] = j
+				}
+			}
 			baseHashHex := bytesToHex(baseHash[:])
 			var base *PackfileObject
-			for j := range objects {
-				h := gitHashRaw(objects[j].Type, objects[j].Data)
-				if h == baseHashHex {
-					base = &objects[j]
-					break
-				}
+			if baseIdx, ok := objectsByHash[baseHashHex]; ok {
+				b := objects[baseIdx]
+				base = &b
 			}
 			if base == nil && resolver != nil {
 				resolvedBase, ok, err := resolver(baseHashHex)
@@ -137,13 +182,12 @@ func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]
 			if base == nil {
 				return nil, fmt.Errorf("object %d: ref-delta base %s not found", i, baseHashHex)
 			}
-			resolved, err := applyDelta(base.Data, deltaData)
+			resolved, err := applyDeltaBounded(base.Data, deltaData, maxPackTotalInflatedBytes-totalInflated)
 			if err != nil {
 				return nil, fmt.Errorf("object %d: apply delta: %w", i, err)
 			}
-			obj := PackfileObject{Type: base.Type, Data: resolved}
-			objects = append(objects, obj)
-			objectsByOffset[offset] = &objects[len(objects)-1]
+			totalInflated += int64(len(resolved))
+			recordObject(offset, PackfileObject{Type: base.Type, Data: resolved})
 
 		default:
 			return nil, fmt.Errorf("object %d: unknown type %d", i, objType)
@@ -232,27 +276,58 @@ func readOfsOffset(r io.ByteReader) (int64, error) {
 	return offset, nil
 }
 
-func readZlib(r io.Reader, expectedSize int64) ([]byte, error) {
+func readZlibBounded(r io.Reader, expectedSize, maxBytes int64) ([]byte, error) {
 	zr, err := zlib.NewReader(r)
 	if err != nil {
 		return nil, err
 	}
 	defer zr.Close()
-	return io.ReadAll(zr)
+	limit := maxBytes
+	if expectedSize >= 0 && expectedSize < limit {
+		limit = expectedSize
+	}
+	if limit > maxPackObjectBytes {
+		limit = maxPackObjectBytes
+	}
+	data, err := io.ReadAll(io.LimitReader(zr, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, fmt.Errorf("inflated object exceeds size limit (%d bytes)", limit)
+	}
+	if expectedSize >= 0 && int64(len(data)) != expectedSize {
+		return nil, fmt.Errorf("inflated object size mismatch: got %d, expected %d", len(data), expectedSize)
+	}
+	return data, nil
 }
 
 // applyDelta applies a git delta instruction stream to a base object.
 func applyDelta(base, delta []byte) ([]byte, error) {
+	return applyDeltaBounded(base, delta, maxPackObjectBytes)
+}
+
+func applyDeltaBounded(base, delta []byte, maxBytes int64) ([]byte, error) {
 	dr := bytes.NewReader(delta)
 
 	// Read base size and result size (variable-length integers)
-	_, err := readDeltaSize(dr)
+	baseSize, err := readDeltaSize(dr)
 	if err != nil {
 		return nil, fmt.Errorf("read base size: %w", err)
+	}
+	if baseSize != int64(len(base)) {
+		return nil, fmt.Errorf("delta base size mismatch: got %d, expected %d", len(base), baseSize)
 	}
 	resultSize, err := readDeltaSize(dr)
 	if err != nil {
 		return nil, fmt.Errorf("read result size: %w", err)
+	}
+	limit := maxBytes
+	if limit > maxPackObjectBytes {
+		limit = maxPackObjectBytes
+	}
+	if resultSize < 0 || resultSize > limit {
+		return nil, fmt.Errorf("delta result size %d exceeds limit %d", resultSize, limit)
 	}
 
 	result := make([]byte, 0, resultSize)
@@ -267,42 +342,69 @@ func applyDelta(base, delta []byte) ([]byte, error) {
 			// Copy from base
 			var offset, size int64
 			if cmd&0x01 != 0 {
-				b, _ := dr.ReadByte()
+				b, err := dr.ReadByte()
+				if err != nil {
+					return nil, fmt.Errorf("delta copy offset: %w", err)
+				}
 				offset |= int64(b)
 			}
 			if cmd&0x02 != 0 {
-				b, _ := dr.ReadByte()
+				b, err := dr.ReadByte()
+				if err != nil {
+					return nil, fmt.Errorf("delta copy offset: %w", err)
+				}
 				offset |= int64(b) << 8
 			}
 			if cmd&0x04 != 0 {
-				b, _ := dr.ReadByte()
+				b, err := dr.ReadByte()
+				if err != nil {
+					return nil, fmt.Errorf("delta copy offset: %w", err)
+				}
 				offset |= int64(b) << 16
 			}
 			if cmd&0x08 != 0 {
-				b, _ := dr.ReadByte()
+				b, err := dr.ReadByte()
+				if err != nil {
+					return nil, fmt.Errorf("delta copy offset: %w", err)
+				}
 				offset |= int64(b) << 24
 			}
 			if cmd&0x10 != 0 {
-				b, _ := dr.ReadByte()
+				b, err := dr.ReadByte()
+				if err != nil {
+					return nil, fmt.Errorf("delta copy size: %w", err)
+				}
 				size |= int64(b)
 			}
 			if cmd&0x20 != 0 {
-				b, _ := dr.ReadByte()
+				b, err := dr.ReadByte()
+				if err != nil {
+					return nil, fmt.Errorf("delta copy size: %w", err)
+				}
 				size |= int64(b) << 8
 			}
 			if cmd&0x40 != 0 {
-				b, _ := dr.ReadByte()
+				b, err := dr.ReadByte()
+				if err != nil {
+					return nil, fmt.Errorf("delta copy size: %w", err)
+				}
 				size |= int64(b) << 16
 			}
 			if size == 0 {
 				size = 0x10000
 			}
-			if offset+size > int64(len(base)) {
+			if offset < 0 || size < 0 || offset+size > int64(len(base)) {
 				return nil, fmt.Errorf("delta copy out of bounds: offset=%d size=%d base=%d", offset, size, len(base))
+			}
+			if int64(len(result))+size > resultSize {
+				return nil, fmt.Errorf("delta copy exceeds declared result size %d", resultSize)
 			}
 			result = append(result, base[offset:offset+size]...)
 		} else if cmd > 0 {
 			// Insert new data
+			if int64(len(result))+int64(cmd) > resultSize {
+				return nil, fmt.Errorf("delta insert exceeds declared result size %d", resultSize)
+			}
 			insert := make([]byte, cmd)
 			if _, err := io.ReadFull(dr, insert); err != nil {
 				return nil, fmt.Errorf("delta insert: %w", err)

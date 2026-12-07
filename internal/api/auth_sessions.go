@@ -67,34 +67,34 @@ func (s *Server) refreshUserSessionToken(ctx context.Context, user *models.User,
 	return s.authSvc.GenerateSessionToken(user.ID, user.Username, sessionID)
 }
 
+func (s *Server) validateUserSessionClaims(ctx context.Context, claims *auth.Claims) (int, string) {
+	if claims == nil || claims.IsAgent() {
+		return http.StatusOK, ""
+	}
+	if claims.SessionID == "" {
+		return http.StatusUnauthorized, "invalid token"
+	}
+	sessionIDHash := sha256Hex(claims.SessionID)
+	session, err := s.db.GetUserSession(ctx, sessionIDHash)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return http.StatusUnauthorized, "session revoked"
+		}
+		return http.StatusInternalServerError, "internal error"
+	}
+	if session.UserID != claims.UserID || session.RevokedAt != nil || !session.ExpiresAt.After(time.Now().UTC()) {
+		return http.StatusUnauthorized, "session expired"
+	}
+	return http.StatusOK, ""
+}
+
 func (s *Server) sessionAuthMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		claims := auth.GetClaims(r.Context())
-		if claims == nil || claims.IsAgent() {
-			next.ServeHTTP(w, r)
+		if status, msg := s.validateUserSessionClaims(r.Context(), claims); status != http.StatusOK {
+			http.Error(w, `{"error":"`+msg+`"}`, status)
 			return
 		}
-		if claims.SessionID == "" {
-			http.Error(w, `{"error":"invalid token"}`, http.StatusUnauthorized)
-			return
-		}
-
-		// Hash the plain session ID from JWT claims to match the stored hash.
-		sessionIDHash := sha256Hex(claims.SessionID)
-		session, err := s.db.GetUserSession(r.Context(), sessionIDHash)
-		if err != nil {
-			if errors.Is(err, sql.ErrNoRows) {
-				http.Error(w, `{"error":"session revoked"}`, http.StatusUnauthorized)
-				return
-			}
-			http.Error(w, `{"error":"internal error"}`, http.StatusInternalServerError)
-			return
-		}
-		if session.UserID != claims.UserID || session.RevokedAt != nil || !session.ExpiresAt.After(time.Now().UTC()) {
-			http.Error(w, `{"error":"session expired"}`, http.StatusUnauthorized)
-			return
-		}
-
 		next.ServeHTTP(w, r)
 	})
 }

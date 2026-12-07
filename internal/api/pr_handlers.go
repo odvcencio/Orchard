@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/orchard/internal/auth"
 	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/models"
@@ -270,8 +271,10 @@ func (s *Server) handleMergePR(w http.ResponseWriter, r *http.Request) {
 	mergerName := s.resolveMergeActorName(r.Context(), claims)
 
 	mergeHash, sourceBranchDeleted, err := s.prSvc.Merge(r.Context(), owner, repoName, pr, mergerName, service.MergeOptions{
-		Method:             mergeMethod,
-		DeleteSourceBranch: deleteSourceBranch,
+		Method:               mergeMethod,
+		DeleteSourceBranch:   deleteSourceBranch,
+		ExpectedSourceCommit: object.Hash(gate.SourceCommit),
+		ExpectedTargetCommit: object.Hash(gate.TargetCommit),
 	})
 	if err != nil {
 		slog.Error("merge pull request", "error", err, "repo", owner+"/"+repoName, "pr", pr.Number)

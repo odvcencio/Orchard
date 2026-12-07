@@ -26,11 +26,22 @@ import (
 // hash mapping (git↔graft), object conversion, entity extraction, and DB calls.
 type orchardBackend struct {
 	getStore      func(owner, repo string) (*gotstore.RepoStore, error)
+	getStoreCtx   func(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error)
 	db            database.DB
 	getRepo       func(ctx context.Context, owner, repo string) (int64, error)
 	indexLineage  func(ctx context.Context, repoID int64, store *gotstore.RepoStore, commitHash object.Hash) error
 	validateRef   func(ctx context.Context, owner, repo string, repoID int64, refName string, oldHash, newHash object.Hash) error
 	postRefUpdate func(ctx context.Context, owner, repo string, repoID int64, refName string, newHash object.Hash)
+}
+
+func (b *orchardBackend) openStore(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error) {
+	if b.getStoreCtx != nil {
+		return b.getStoreCtx(ctx, owner, repo)
+	}
+	if b.getStore == nil {
+		return nil, fmt.Errorf("store opener not configured")
+	}
+	return b.getStore(owner, repo)
 }
 
 // repoIDString encodes owner+repo as the string key passed through the githttp layer.
@@ -49,7 +60,7 @@ func splitRepoID(repoID string) (owner, repo string) {
 func (b *orchardBackend) InfoRefs(ctx context.Context, repoID string, svc string, w io.Writer) error {
 	owner, repo := splitRepoID(repoID)
 
-	store, err := b.getStore(owner, repo)
+	store, err := b.openStore(ctx, owner, repo)
 	if err != nil {
 		return fmt.Errorf("repository not found: %w", err)
 	}
@@ -136,7 +147,7 @@ func (b *orchardBackend) InfoRefs(ctx context.Context, repoID string, svc string
 func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Writer, r io.Reader) error {
 	owner, repo := splitRepoID(repoID)
 
-	store, err := b.getStore(owner, repo)
+	store, err := b.openStore(ctx, owner, repo)
 	if err != nil {
 		return fmt.Errorf("repository not found: %w", err)
 	}
@@ -216,7 +227,12 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 				return PackfileObject{}, false, err
 			}
 			gitType := gotTypeToPackType(objType)
-			gitData, err := convertGotToGitData(object.Hash(gotHash), objType, data, store.Objects, ctx, b.db, numericRepoID)
+			if raw, ok := readRawGitObject(store, packTypeToString(gitType), baseGitHash); ok {
+				resolved := PackfileObject{Type: gitType, Data: raw}
+				baseObjectCache[baseGitHash] = resolved
+				return resolved, true, nil
+			}
+			gitData, err := convertGotToGitDataWithStore(store, object.Hash(gotHash), objType, data, store.Objects, ctx, b.db, numericRepoID)
 			if err != nil {
 				return PackfileObject{}, false, err
 			}
@@ -304,6 +320,7 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 						sendReceivePackResult(w, fmt.Sprintf("unpack error: write tree: %v", err), nil, nil, useSideband)
 						return nil
 					}
+					_ = writeRawGitObject(store, string(gitHash), obj.Data)
 					knownGotByGit[string(gitHash)] = string(gotHash)
 					pendingMappings = append(pendingMappings, models.HashMapping{
 						RepoID: numericRepoID, GotHash: string(gotHash), GitHash: string(gitHash), ObjectType: "tree",
@@ -331,6 +348,7 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 						sendReceivePackResult(w, fmt.Sprintf("unpack error: write commit: %v", err), nil, nil, useSideband)
 						return nil
 					}
+					_ = writeRawGitObject(store, string(gitHash), obj.Data)
 					knownGotByGit[string(gitHash)] = string(gotHash)
 					pendingMappings = append(pendingMappings, models.HashMapping{
 						RepoID: numericRepoID, GotHash: string(gotHash), GitHash: string(gitHash), ObjectType: "commit",
@@ -354,6 +372,7 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 						sendReceivePackResult(w, fmt.Sprintf("unpack error: write tag: %v", err), nil, nil, useSideband)
 						return nil
 					}
+					_ = writeRawGitObject(store, string(gitHash), obj.Data)
 					knownGotByGit[string(gitHash)] = string(gotHash)
 					pendingMappings = append(pendingMappings, models.HashMapping{
 						RepoID: numericRepoID, GotHash: string(gotHash), GitHash: string(gitHash), ObjectType: "tag",
@@ -462,7 +481,7 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Writer, r io.Reader) error {
 	owner, repo := splitRepoID(repoID)
 
-	store, err := b.getStore(owner, repo)
+	store, err := b.openStore(ctx, owner, repo)
 	if err != nil {
 		return fmt.Errorf("repository not found: %w", err)
 	}
@@ -515,7 +534,8 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 		}
 	}
 
-	// Drain remaining "done" if not yet consumed.
+	// Read post-flush negotiation lines (have <sha> ... done) so incremental
+	// fetches exclude commits, trees, and blobs the client already possesses.
 	for {
 		line, err := githttp.ReadPktLine(br)
 		if err != nil {
@@ -526,22 +546,44 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 			break
 		}
 		if line == nil {
-			break
+			continue
 		}
-		if strings.TrimSpace(string(line)) == "done" {
+		s := strings.TrimSpace(string(line))
+		if strings.HasPrefix(s, "have ") {
+			fields := strings.Fields(s)
+			if len(fields) >= 2 {
+				haves = append(haves, GitHash(fields[1]))
+			}
+			continue
+		}
+		if s == "done" {
 			break
 		}
 	}
 
 	haveSet := make(map[object.Hash]bool)
 	for _, gh := range haves {
-		if gotHash, err := b.db.GetGotHash(ctx, numericRepoID, string(gh)); err == nil {
-			haveSet[object.Hash(gotHash)] = true
+		if gotHash, err := b.db.GetGotHash(ctx, numericRepoID, string(gh)); err == nil && gotHash != "" {
+			rootHave := object.Hash(gotHash)
+			if haveSet[rootHave] {
+				continue
+			}
+			// Expand reachable ancestors/trees/blobs of known have commits.
+			if objs, walkErr := walkGotObjects(store.Objects, rootHave, func(cur object.Hash) bool {
+				return haveSet[cur]
+			}); walkErr == nil {
+				for _, obj := range objs {
+					haveSet[obj] = true
+				}
+			} else {
+				haveSet[rootHave] = true
+			}
 		}
 	}
 
 	var packObjects []PackfileObject
 	var uploadErr *uploadPackError
+	sentGot := make(map[object.Hash]bool)
 
 	for _, wantGitHash := range wants {
 		gotHash, err := b.db.GetGotHash(ctx, numericRepoID, string(wantGitHash))
@@ -550,7 +592,7 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 		}
 
 		missing, err := walkGotObjects(store.Objects, object.Hash(gotHash), func(h object.Hash) bool {
-			return haveSet[h]
+			return haveSet[h] || sentGot[h]
 		})
 		if err != nil {
 			uploadErr = &uploadPackError{http.StatusUnprocessableEntity, fmt.Sprintf("invalid object graph: %v", err), useSideband}
@@ -558,16 +600,28 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 		}
 
 		for _, m := range missing {
+			if sentGot[m] {
+				continue
+			}
+			sentGot[m] = true
 			objType, data, err := store.Objects.Read(m)
 			if err != nil {
 				uploadErr = &uploadPackError{http.StatusUnprocessableEntity, fmt.Sprintf("read object %s: %v", m, err), useSideband}
 				break
 			}
 			gitType := gotTypeToPackType(objType)
-			gitData, err := convertGotToGitData(m, objType, data, store.Objects, ctx, b.db, numericRepoID)
-			if err != nil {
-				uploadErr = &uploadPackError{http.StatusUnprocessableEntity, fmt.Sprintf("convert object %s to git: %v", m, err), useSideband}
-				break
+			var gitData []byte
+			if string(m) == gotHash {
+				if raw, ok := readRawGitObject(store, packTypeToString(gitType), string(wantGitHash)); ok {
+					gitData = raw
+				}
+			}
+			if gitData == nil {
+				gitData, err = convertGotToGitDataWithStore(store, m, objType, data, store.Objects, ctx, b.db, numericRepoID)
+				if err != nil {
+					uploadErr = &uploadPackError{http.StatusUnprocessableEntity, fmt.Sprintf("convert object %s to git: %v", m, err), useSideband}
+					break
+				}
 			}
 			packObjects = append(packObjects, PackfileObject{Type: gitType, Data: gitData})
 		}
@@ -808,7 +862,7 @@ func writeReceivePackError(w io.Writer, msg string, useSideband bool) error {
 // authorizeWithRepoIDString wraps the legacy authorize func into the githttp.Hooks.Authorize signature.
 func authorizeWithRepoIDString(
 	authorize func(r *http.Request, owner, repo string, write bool) (int, error),
-	getStore func(owner, repo string) (*gotstore.RepoStore, error),
+	openStore func(ctx context.Context, owner, repo string) (*gotstore.RepoStore, error),
 ) func(r *http.Request, owner, repo string, write bool) (string, int, error) {
 	return func(r *http.Request, owner, repo string, write bool) (string, int, error) {
 		if authorize == nil {
@@ -817,8 +871,8 @@ func authorizeWithRepoIDString(
 		status, err := authorize(r, owner, repo, write)
 		if err != nil {
 			// Check if repo exists to return 403 instead of 404.
-			if status == http.StatusNotFound && getStore != nil {
-				if store, storeErr := getStore(owner, repo); storeErr == nil && store != nil {
+			if status == http.StatusNotFound && openStore != nil {
+				if store, storeErr := openStore(r.Context(), owner, repo); storeErr == nil && store != nil {
 					status = http.StatusForbidden
 					err = errors.New(http.StatusText(http.StatusForbidden))
 				}

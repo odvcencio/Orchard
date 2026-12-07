@@ -15,8 +15,8 @@ RUN sed -i '/^replace /d' go.mod && CGO_ENABLED=0 go build -ldflags="-s -w" -o /
 FROM alpine:3.20
 RUN apk add --no-cache ca-certificates
 COPY --from=builder /orchard /usr/local/bin/orchard
+RUN addgroup -S -g 1000 orchard && adduser -S -u 1000 -G orchard orchard
 RUN mkdir -p /data && chown 1000:1000 /data
-RUN addgroup -S orchard && adduser -S orchard -G orchard
 USER orchard
 EXPOSE 3000
 ENTRYPOINT ["orchard"]

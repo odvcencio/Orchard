@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -22,6 +23,8 @@ type MergeGateResult struct {
 	Allowed              bool                      `json:"allowed"`
 	Reasons              []string                  `json:"reasons,omitempty"`
 	EntityOwnerApprovals []EntityOwnerApprovalGate `json:"entity_owner_approvals,omitempty"`
+	SourceCommit         string                    `json:"source_commit,omitempty"`
+	TargetCommit         string                    `json:"target_commit,omitempty"`
 }
 
 type EntityOwnerApprovalGate struct {
@@ -80,9 +83,9 @@ func (s *PRService) ListPRCheckRunsPage(ctx context.Context, prID int64, page, p
 }
 
 // EvaluateBranchUpdateGate evaluates branch-protection checks that can be
-// enforced for direct ref updates (pushes).
+// enforced for direct ref updates (pushes and deletions).
 func (s *PRService) EvaluateBranchUpdateGate(ctx context.Context, repoID int64, branch string, oldHead, newHead object.Hash) ([]string, error) {
-	if strings.TrimSpace(branch) == "" || newHead == "" {
+	if strings.TrimSpace(branch) == "" {
 		return nil, nil
 	}
 
@@ -95,6 +98,9 @@ func (s *PRService) EvaluateBranchUpdateGate(ctx context.Context, repoID int64, 
 	}
 	if !rule.Enabled {
 		return nil, nil
+	}
+	if newHead == "" {
+		return []string{fmt.Sprintf("protected branch %q cannot be deleted", branch)}, nil
 	}
 
 	store, err := s.repoSvc.OpenStoreByID(ctx, repoID)
@@ -124,6 +130,22 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 		result.Allowed = false
 		result.Reasons = append(result.Reasons, "pull request is still a draft")
 		return result, nil
+	}
+
+	// Snapshot the source and target commits once so every merge-gate check and
+	// the subsequent Merge() execution evaluate the exact same commit pair.
+	var srcHash, tgtHash object.Hash
+	if pr != nil {
+		if store, openErr := s.repoSvc.OpenStoreByID(ctx, repoID); openErr == nil && store != nil {
+			if h, err := store.Refs.Get("heads/" + pr.SourceBranch); err == nil {
+				srcHash = h
+				result.SourceCommit = string(h)
+			}
+			if h, err := store.Refs.Get("heads/" + pr.TargetBranch); err == nil {
+				tgtHash = h
+				result.TargetCommit = string(h)
+			}
+		}
 	}
 
 	rule, err := s.GetBranchProtectionRule(ctx, repoID, pr.TargetBranch)
@@ -156,7 +178,7 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	}
 
 	if rule.RequireEntityOwnerApproval {
-		reasons, approvals, evalErr := s.evaluateEntityOwnerApprovals(ctx, repoID, pr, reviews)
+		reasons, approvals, evalErr := s.evaluateEntityOwnerApprovals(ctx, repoID, pr, reviews, srcHash, tgtHash)
 		if evalErr != nil {
 			result.Reasons = append(result.Reasons, fmt.Sprintf("unable to evaluate entity owner approvals: %v", evalErr))
 		}
@@ -167,7 +189,7 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	}
 
 	if rule.RequireLintPass {
-		reasons, evalErr := s.evaluateLintPass(ctx, repoID, pr)
+		reasons, evalErr := s.evaluateLintPass(ctx, repoID, pr, srcHash, tgtHash)
 		if evalErr != nil {
 			result.Reasons = append(result.Reasons, fmt.Sprintf("unable to evaluate lint gate: %v", evalErr))
 		}
@@ -175,7 +197,7 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	}
 
 	if rule.RequireNoNewDeadCode {
-		reasons, evalErr := s.evaluateNoNewDeadCode(ctx, repoID, pr)
+		reasons, evalErr := s.evaluateNoNewDeadCode(ctx, repoID, pr, srcHash, tgtHash)
 		if evalErr != nil {
 			result.Reasons = append(result.Reasons, fmt.Sprintf("unable to evaluate dead-code gate: %v", evalErr))
 		}
@@ -183,7 +205,7 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	}
 
 	if rule.RequireSignedCommits {
-		reasons, evalErr := s.evaluateSignedCommits(ctx, repoID, pr)
+		reasons, evalErr := s.evaluateSignedCommits(ctx, repoID, pr, srcHash, tgtHash)
 		if evalErr != nil {
 			result.Reasons = append(result.Reasons, fmt.Sprintf("unable to evaluate signed-commit gate: %v", evalErr))
 		}
@@ -205,7 +227,7 @@ func (s *PRService) EvaluateMergeGate(ctx context.Context, repoID int64, pr *mod
 	return result, nil
 }
 
-func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int64, pr *models.PullRequest, reviews []models.PRReview) ([]string, []EntityOwnerApprovalGate, error) {
+func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int64, pr *models.PullRequest, reviews []models.PRReview, srcHash, tgtHash object.Hash) ([]string, []EntityOwnerApprovalGate, error) {
 	store, err := s.repoSvc.OpenStoreByID(ctx, repoID)
 	if err != nil {
 		return nil, nil, err
@@ -215,7 +237,7 @@ func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int
 		return nil, nil, err
 	}
 
-	cfg, err := loadGraftOwnersForBranch(store, pr.TargetBranch)
+	cfg, err := loadGraftOwnersForCommit(store, pr.TargetBranch, tgtHash)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -223,7 +245,7 @@ func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int
 		return nil, nil, nil
 	}
 
-	changes, err := listPREntityChanges(store, pr.SourceBranch, pr.TargetBranch)
+	changes, err := listPREntityChanges(store, pr.SourceBranch, pr.TargetBranch, srcHash, tgtHash)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -307,13 +329,13 @@ func (s *PRService) evaluateEntityOwnerApprovals(ctx context.Context, repoID int
 	return reasons, approvals, nil
 }
 
-func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *models.PullRequest) ([]string, error) {
+func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *models.PullRequest, srcHash, tgtHash object.Hash) ([]string, error) {
 	store, err := s.repoSvc.OpenStoreByID(ctx, repoID)
 	if err != nil {
 		return nil, err
 	}
 
-	changedSet, srcMap, srcFiles, err := resolveChangedFiles(store, pr.SourceBranch, pr.TargetBranch)
+	changedSet, srcMap, srcFiles, err := resolveChangedFiles(store, pr.SourceBranch, pr.TargetBranch, srcHash, tgtHash)
 	if err != nil {
 		return nil, err
 	}
@@ -338,14 +360,19 @@ func (s *PRService) evaluateLintPass(ctx context.Context, repoID int64, pr *mode
 
 // resolveChangedFiles resolves the source and target branch heads, flattens their
 // trees, and returns the set of changed paths along with the source file map and list.
-func resolveChangedFiles(store *gotstore.RepoStore, srcBranch, tgtBranch string) (map[string]struct{}, map[string]FileEntry, []FileEntry, error) {
-	srcHash, err := store.Refs.Get("heads/" + srcBranch)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("resolve source branch %q: %w", srcBranch, err)
+func resolveChangedFiles(store *gotstore.RepoStore, srcBranch, tgtBranch string, srcHash, tgtHash object.Hash) (map[string]struct{}, map[string]FileEntry, []FileEntry, error) {
+	var err error
+	if srcHash == "" {
+		srcHash, err = store.Refs.Get("heads/" + srcBranch)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("resolve source branch %q: %w", srcBranch, err)
+		}
 	}
-	tgtHash, err := store.Refs.Get("heads/" + tgtBranch)
-	if err != nil {
-		return nil, nil, nil, fmt.Errorf("resolve target branch %q: %w", tgtBranch, err)
+	if tgtHash == "" {
+		tgtHash, err = store.Refs.Get("heads/" + tgtBranch)
+		if err != nil {
+			return nil, nil, nil, fmt.Errorf("resolve target branch %q: %w", tgtBranch, err)
+		}
 	}
 	srcCommit, err := store.Objects.ReadCommit(srcHash)
 	if err != nil {
@@ -388,29 +415,43 @@ func resolveChangedFiles(store *gotstore.RepoStore, srcBranch, tgtBranch string)
 	return changedSet, srcMap, srcFiles, nil
 }
 
-// materializeSourceTree writes all source files to a temporary directory and
+// materializeSourceTree writes all source files to a temporary directory rooted
+// with os.OpenRoot (preventing path traversal from crafted tree entries) and
 // returns the temp dir path plus the content bytes for files in the changed set.
 func materializeSourceTree(store *gotstore.RepoStore, srcFiles []FileEntry, changedSet map[string]struct{}) (string, map[string][]byte, error) {
 	tmpDir, err := os.MkdirTemp("", "orchard-pr-lint-*")
 	if err != nil {
 		return "", nil, err
 	}
+	root, err := os.OpenRoot(tmpDir)
+	if err != nil {
+		os.RemoveAll(tmpDir)
+		return "", nil, err
+	}
+	defer root.Close()
 
 	sourceDataByPath := make(map[string][]byte, len(srcFiles))
 	for _, fe := range srcFiles {
 		if strings.TrimSpace(fe.BlobHash) == "" {
 			continue
 		}
+		if !fs.ValidPath(fe.Path) || fe.Path == "." {
+			os.RemoveAll(tmpDir)
+			return "", nil, fmt.Errorf("invalid tree path %q", fe.Path)
+		}
 		blob, readErr := store.Objects.ReadBlob(object.Hash(fe.BlobHash))
 		if readErr != nil {
-			continue
-		}
-		fullPath := filepath.Join(tmpDir, fe.Path)
-		if err := os.MkdirAll(filepath.Dir(fullPath), 0o755); err != nil {
 			os.RemoveAll(tmpDir)
-			return "", nil, err
+			return "", nil, fmt.Errorf("read blob %s for %s: %w", fe.BlobHash, fe.Path, readErr)
 		}
-		if err := os.WriteFile(fullPath, blob.Data, 0o644); err != nil {
+		relPath := filepath.FromSlash(fe.Path)
+		if dir := filepath.Dir(relPath); dir != "." && dir != "" {
+			if err := root.MkdirAll(dir, 0o700); err != nil {
+				os.RemoveAll(tmpDir)
+				return "", nil, err
+			}
+		}
+		if err := root.WriteFile(relPath, blob.Data, 0o600); err != nil {
 			os.RemoveAll(tmpDir)
 			return "", nil, err
 		}
@@ -479,7 +520,7 @@ func collectLintViolations(changedSet map[string]struct{}, srcMap map[string]Fil
 	return reasons
 }
 
-func (s *PRService) evaluateNoNewDeadCode(ctx context.Context, repoID int64, pr *models.PullRequest) ([]string, error) {
+func (s *PRService) evaluateNoNewDeadCode(ctx context.Context, repoID int64, pr *models.PullRequest, srcHash, tgtHash object.Hash) ([]string, error) {
 	if s.codeIntelSvc == nil {
 		return nil, fmt.Errorf("code intelligence service is not configured")
 	}
@@ -492,11 +533,19 @@ func (s *PRService) evaluateNoNewDeadCode(ctx context.Context, repoID int64, pr 
 		return nil, fmt.Errorf("repository owner is unavailable")
 	}
 
-	baseIdx, err := s.codeIntelSvc.BuildIndex(ctx, repo.OwnerName, repo.Name, pr.TargetBranch)
+	baseRef := pr.TargetBranch
+	if tgtHash != "" {
+		baseRef = string(tgtHash)
+	}
+	headRef := pr.SourceBranch
+	if srcHash != "" {
+		headRef = string(srcHash)
+	}
+	baseIdx, err := s.codeIntelSvc.BuildIndex(ctx, repo.OwnerName, repo.Name, baseRef)
 	if err != nil {
 		return nil, fmt.Errorf("build base index: %w", err)
 	}
-	headIdx, err := s.codeIntelSvc.BuildIndex(ctx, repo.OwnerName, repo.Name, pr.SourceBranch)
+	headIdx, err := s.codeIntelSvc.BuildIndex(ctx, repo.OwnerName, repo.Name, headRef)
 	if err != nil {
 		return nil, fmt.Errorf("build head index: %w", err)
 	}
@@ -538,19 +587,23 @@ func (s *PRService) evaluateNoNewDeadCode(ctx context.Context, repoID int64, pr 
 	return reasons, nil
 }
 
-func (s *PRService) evaluateSignedCommits(ctx context.Context, repoID int64, pr *models.PullRequest) ([]string, error) {
+func (s *PRService) evaluateSignedCommits(ctx context.Context, repoID int64, pr *models.PullRequest, sourceHead, targetHead object.Hash) ([]string, error) {
 	store, err := s.repoSvc.OpenStoreByID(ctx, repoID)
 	if err != nil {
 		return nil, err
 	}
 
-	sourceHead, err := store.Refs.Get("heads/" + pr.SourceBranch)
-	if err != nil {
-		return nil, fmt.Errorf("resolve source branch %q: %w", pr.SourceBranch, err)
+	if sourceHead == "" {
+		sourceHead, err = store.Refs.Get("heads/" + pr.SourceBranch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve source branch %q: %w", pr.SourceBranch, err)
+		}
 	}
-	targetHead, err := store.Refs.Get("heads/" + pr.TargetBranch)
-	if err != nil {
-		return nil, fmt.Errorf("resolve target branch %q: %w", pr.TargetBranch, err)
+	if targetHead == "" {
+		targetHead, err = store.Refs.Get("heads/" + pr.TargetBranch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve target branch %q: %w", pr.TargetBranch, err)
+		}
 	}
 
 	return s.evaluateSignedCommitRange(ctx, store, sourceHead, targetHead)
@@ -651,10 +704,13 @@ func shortHash(h object.Hash) string {
 	return s[:12]
 }
 
-func loadGraftOwnersForBranch(store *gotstore.RepoStore, branch string) (*graftOwnersConfig, error) {
-	headHash, err := store.Refs.Get("heads/" + branch)
-	if err != nil {
-		return nil, fmt.Errorf("resolve target branch %q: %w", branch, err)
+func loadGraftOwnersForCommit(store *gotstore.RepoStore, branch string, headHash object.Hash) (*graftOwnersConfig, error) {
+	var err error
+	if headHash == "" {
+		headHash, err = store.Refs.Get("heads/" + branch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve target branch %q: %w", branch, err)
+		}
 	}
 	commit, err := store.Objects.ReadCommit(headHash)
 	if err != nil {
@@ -675,14 +731,19 @@ func loadGraftOwnersForBranch(store *gotstore.RepoStore, branch string) (*graftO
 	return parseGraftOwners(blob.Data)
 }
 
-func listPREntityChanges(store *gotstore.RepoStore, sourceBranch, targetBranch string) ([]ownerEntityChange, error) {
-	srcHash, err := store.Refs.Get("heads/" + sourceBranch)
-	if err != nil {
-		return nil, fmt.Errorf("resolve source branch %q: %w", sourceBranch, err)
+func listPREntityChanges(store *gotstore.RepoStore, sourceBranch, targetBranch string, srcHash, tgtHash object.Hash) ([]ownerEntityChange, error) {
+	var err error
+	if srcHash == "" {
+		srcHash, err = store.Refs.Get("heads/" + sourceBranch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve source branch %q: %w", sourceBranch, err)
+		}
 	}
-	tgtHash, err := store.Refs.Get("heads/" + targetBranch)
-	if err != nil {
-		return nil, fmt.Errorf("resolve target branch %q: %w", targetBranch, err)
+	if tgtHash == "" {
+		tgtHash, err = store.Refs.Get("heads/" + targetBranch)
+		if err != nil {
+			return nil, fmt.Errorf("resolve target branch %q: %w", targetBranch, err)
+		}
 	}
 
 	srcCommit, err := store.Objects.ReadCommit(srcHash)
@@ -740,19 +801,19 @@ func listPREntityChanges(store *gotstore.RepoStore, sourceBranch, targetBranch s
 		if hasSrc && srcEntry.BlobHash != "" {
 			srcData, err = readBlobData(store.Objects, object.Hash(srcEntry.BlobHash))
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("read source blob for %s: %w", path, err)
 			}
 		}
 		if hasTgt && tgtEntry.BlobHash != "" {
 			tgtData, err = readBlobData(store.Objects, object.Hash(tgtEntry.BlobHash))
 			if err != nil {
-				continue
+				return nil, fmt.Errorf("read target blob for %s: %w", path, err)
 			}
 		}
 
 		fd, err := gotdiff.DiffFiles(path, tgtData, srcData)
 		if err != nil {
-			continue
+			return nil, fmt.Errorf("diff entities for %s: %w", path, err)
 		}
 		for _, c := range fd.Changes {
 			key := path + "\x00" + c.Key

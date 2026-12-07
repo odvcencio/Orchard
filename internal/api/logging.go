@@ -222,12 +222,7 @@ func corsMiddleware(allowedOrigins []string, next http.Handler) http.Handler {
 			switch {
 			case wildcard:
 				w.Header().Set("Access-Control-Allow-Origin", "*")
-			case origin != "" && len(allowed) == 0:
-				// No origins configured — reflect the request origin (safe for same-origin deployments)
-				w.Header().Set("Access-Control-Allow-Origin", origin)
-				w.Header().Set("Access-Control-Allow-Credentials", "true")
-				w.Header().Set("Vary", "Origin")
-			case origin != "":
+			case origin != "" && len(allowed) > 0:
 				if _, ok := allowed[origin]; ok {
 					w.Header().Set("Access-Control-Allow-Origin", origin)
 					w.Header().Set("Access-Control-Allow-Credentials", "true")
@@ -296,11 +291,23 @@ func requestRateLimitMiddleware(ipResolver clientIPResolver, limiter *requestRat
 func (r clientIPResolver) clientIPFromRequest(req *http.Request) string {
 	if r.trustXForwardedFor(req) {
 		forwarded := strings.TrimSpace(req.Header.Get("X-Forwarded-For"))
-		if idx := strings.Index(forwarded, ","); idx >= 0 {
-			forwarded = strings.TrimSpace(forwarded[:idx])
-		}
 		if forwarded != "" {
-			return forwarded
+			// Walk right-to-left and pick the rightmost address not belonging to a trusted proxy,
+			// preventing clients from spoofing the leftmost X-Forwarded-For entry.
+			parts := strings.Split(forwarded, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if candidate == "" {
+					continue
+				}
+				ip := net.ParseIP(candidate)
+				if ip == nil {
+					continue
+				}
+				if !r.isTrustedProxyIP(ip) {
+					return candidate
+				}
+			}
 		}
 	}
 	host, _, err := net.SplitHostPort(strings.TrimSpace(req.RemoteAddr))
@@ -310,12 +317,7 @@ func (r clientIPResolver) clientIPFromRequest(req *http.Request) string {
 	return strings.TrimSpace(req.RemoteAddr)
 }
 
-func (r clientIPResolver) trustXForwardedFor(req *http.Request) bool {
-	host := strings.TrimSpace(req.RemoteAddr)
-	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
-		host = parsedHost
-	}
-	ip := net.ParseIP(host)
+func (r clientIPResolver) isTrustedProxyIP(ip net.IP) bool {
 	if ip == nil {
 		return false
 	}
@@ -325,6 +327,14 @@ func (r clientIPResolver) trustXForwardedFor(req *http.Request) bool {
 		}
 	}
 	return false
+}
+
+func (r clientIPResolver) trustXForwardedFor(req *http.Request) bool {
+	host := strings.TrimSpace(req.RemoteAddr)
+	if parsedHost, _, err := net.SplitHostPort(host); err == nil {
+		host = parsedHost
+	}
+	return r.isTrustedProxyIP(net.ParseIP(host))
 }
 
 // auditIP extracts the client IP for audit log entries, using the same
@@ -354,14 +364,33 @@ func requestBodyLimitMiddleware(next http.Handler) http.Handler {
 	})
 }
 
-func securityHeadersMiddleware(next http.Handler) http.Handler {
+func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Apply route-aware transfer deadlines so large Git/Graft pushes and
+		// clones are not severed by a short global HTTP timeout while normal
+		// REST/UI routes remain bounded.
+		rc := http.NewResponseController(w)
+		now := time.Now()
+		switch {
+		case strings.HasPrefix(r.URL.Path, "/git/"), strings.HasPrefix(r.URL.Path, "/graft/"):
+			_ = rc.SetReadDeadline(now.Add(15 * time.Minute))
+			_ = rc.SetWriteDeadline(now.Add(15 * time.Minute))
+		case strings.HasSuffix(r.URL.Path, "/events"):
+			_ = rc.SetReadDeadline(now.Add(30 * time.Second))
+			_ = rc.SetWriteDeadline(time.Time{})
+		default:
+			_ = rc.SetReadDeadline(now.Add(30 * time.Second))
+			_ = rc.SetWriteDeadline(now.Add(60 * time.Second))
+		}
+
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		w.Header().Set("Referrer-Policy", "strict-origin-when-cross-origin")
 		w.Header().Set("X-XSS-Protection", "1; mode=block")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("X-Orchard-PQC-KEM", "X25519MLKEM768")
+		if s.tlsEnabled || r.TLS != nil {
+			w.Header().Set("X-Orchard-PQC-KEM", "X25519MLKEM768")
+		}
 		w.Header().Set("X-Orchard-PQC-Sig", "hybrid-ed25519-mldsa65")
 		if r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https") {
 			w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains; preload")

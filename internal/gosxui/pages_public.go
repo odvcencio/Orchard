@@ -504,8 +504,11 @@ func (u *UI) pageExplore(ctx *server.Context) gosx.Node {
 	}
 
 	var repos []models.Repository
+	var loadErr error
 	if u.deps.DB != nil {
-		if list, err := u.deps.DB.ListPublicRepositoriesPage(r.Context(), sortBy, 60, 0); err == nil {
+		var list []models.Repository
+		list, loadErr = u.deps.DB.ListPublicRepositoriesPage(r.Context(), sortBy, 60, 0)
+		if loadErr == nil {
 			for _, repo := range list {
 				if q != "" {
 					hay := strings.ToLower(repo.OwnerName + "/" + repo.Name + " " + repo.Description)
@@ -546,7 +549,12 @@ func (u *UI) pageExplore(ctx *server.Context) gosx.Node {
 	}
 
 	var listNode gosx.Node
-	if len(cards) == 0 {
+	if loadErr != nil {
+		listNode = gosx.El("div", gosx.Attrs(gosx.Attr("class", "alert alert-error")),
+			gosx.Text("Unable to load repositories right now. "),
+			gosx.El("a", gosx.Attrs(gosx.Attr("href", r.URL.RequestURI()), gosx.Attr("style", "color:inherit;text-decoration:underline;font-weight:600")), gosx.Text("Retry")),
+		)
+	} else if len(cards) == 0 {
 		listNode = gsxEmptyState("No public repositories yet", "Create your first Graft or Git repository to browse entities, call graphs, and bespoke syntax highlighting.", "Create Repository", "/new")
 	} else {
 		listNode = gosx.El("div", gosx.Attrs(gosx.Attr("class", "grid-2")), gosx.Fragment(cards...))
@@ -630,7 +638,17 @@ func (u *UI) pageLanguagesAndPlayground(ctx *server.Context) gosx.Node {
 
 	var dynamicRegs []*service.GrammarRegistration
 	if u.deps.GrammarRegistry != nil {
-		dynamicRegs = u.deps.GrammarRegistry.ListAllRegistrations()
+		for _, reg := range u.deps.GrammarRegistry.ListAllRegistrations() {
+			if reg == nil {
+				continue
+			}
+			if u.deps.CanReadRepo != nil {
+				if _, ok := u.deps.CanReadRepo(ctx.Request, reg.Owner, reg.Repo); !ok {
+					continue
+				}
+			}
+			dynamicRegs = append(dynamicRegs, reg)
+		}
 	}
 
 	// Render initial highlighted preview server-side so it's live on first paint!

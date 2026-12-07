@@ -55,7 +55,7 @@ func (p *PostgresDB) GetGotHash(ctx context.Context, repoID int64, gitHash strin
 func (p *PostgresDB) GetGitHash(ctx context.Context, repoID int64, gotHash string) (string, error) {
 	var h string
 	err := p.db.QueryRowContext(ctx,
-		`SELECT git_hash FROM hash_mapping WHERE repo_id = $1 AND got_hash = $2`, repoID, gotHash).Scan(&h)
+		`SELECT git_hash FROM hash_mapping WHERE repo_id = $1 AND got_hash = $2 LIMIT 1`, repoID, gotHash).Scan(&h)
 	return h, err
 }
 
@@ -204,13 +204,31 @@ func (p *PostgresDB) EnqueueIndexingJob(ctx context.Context, job *models.Indexin
 	return nil
 }
 
+const pgIndexingJobLeaseTimeout = 10 * time.Minute
+
 func (p *PostgresDB) ClaimIndexingJob(ctx context.Context) (*models.IndexingJob, error) {
+	staleBefore := time.Now().UTC().Add(-pgIndexingJobLeaseTimeout)
+
+	// Fail any abandoned in-progress jobs that already exhausted max_attempts.
+	_, _ = p.db.ExecContext(ctx,
+		`UPDATE indexing_jobs
+		 SET status = $1,
+			 last_error = 'worker lease expired after max attempts',
+			 completed_at = NOW(),
+			 updated_at = NOW()
+		 WHERE status = $2
+		   AND started_at IS NOT NULL
+		   AND started_at <= $3
+		   AND attempt_count >= max_attempts`,
+		models.IndexJobFailed, models.IndexJobInProgress, staleBefore,
+	)
+
 	row := p.db.QueryRowContext(ctx,
 		`WITH next_job AS (
 			 SELECT id
 			 FROM indexing_jobs
-			 WHERE status = $1
-			   AND next_attempt_at <= NOW()
+			 WHERE (status = $1 AND next_attempt_at <= NOW())
+			    OR (status = $2 AND started_at IS NOT NULL AND started_at <= $3 AND attempt_count < max_attempts)
 			 ORDER BY next_attempt_at ASC, id ASC
 			 LIMIT 1
 			 FOR UPDATE SKIP LOCKED
@@ -224,7 +242,7 @@ func (p *PostgresDB) ClaimIndexingJob(ctx context.Context) (*models.IndexingJob,
 		 FROM next_job
 		 WHERE j.id = next_job.id
 		 RETURNING j.id, j.repo_id, j.commit_hash, j.job_type, j.status, j.attempt_count, j.max_attempts, j.last_error, j.next_attempt_at, j.created_at, j.updated_at, j.started_at, j.completed_at`,
-		models.IndexJobQueued, models.IndexJobInProgress,
+		models.IndexJobQueued, models.IndexJobInProgress, staleBefore,
 	)
 	job, err := scanPostgresIndexingJob(row)
 	if err != nil {

@@ -92,6 +92,9 @@ func (s *Server) authenticateProtocolUser(r *http.Request) (*models.User, bool, 
 		if err != nil {
 			return nil, false, http.StatusUnauthorized, fmt.Errorf("invalid token")
 		}
+		if status, msg := s.validateUserSessionClaims(r.Context(), claims); status != http.StatusOK {
+			return nil, false, status, fmt.Errorf("%s", msg)
+		}
 		u, err := s.db.GetUserByID(r.Context(), claims.UserID)
 		if err != nil {
 			if errors.Is(err, sql.ErrNoRows) {

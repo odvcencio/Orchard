@@ -84,16 +84,15 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 			loginURL := fmt.Sprintf("%s/login?token=%s", s.baseURL, magicToken)
 			if err := s.emailSvc.MagicLink(r.Context(), user.Email, loginURL); err != nil {
 				slog.Error("send signup magic link email", "error", err, "email", user.Email)
-				// Email failed — expose token so the user can still complete verification.
 				resp["magic_link_sent"] = false
-				resp["magic_token"] = magicToken
 			} else {
 				resp["magic_link_sent"] = true
 			}
+		} else if s.magicLinkSink != nil {
+			s.magicLinkSink(user.Email, magicToken)
+			resp["magic_link_sent"] = true
 		} else {
-			// No email transport: expose token for dev/test environments.
 			resp["magic_link_sent"] = false
-			resp["magic_token"] = magicToken
 		}
 
 		jsonResponse(w, http.StatusCreated, resp)

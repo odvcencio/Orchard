@@ -487,8 +487,20 @@
     }
     var logoutBtn = e.target.closest('[data-action="logout"]');
     if (logoutBtn) {
+      logoutBtn.disabled = true;
       fetch('/api/v1/auth/logout', { method: 'POST', credentials: 'same-origin' })
-        .finally(function () { window.location.href = '/'; });
+        .then(function (r) {
+          if (r.ok || r.status === 401) {
+            window.location.href = '/';
+          } else {
+            showToast('Sign out failed (HTTP ' + r.status + ') — please try again', 'error');
+            logoutBtn.disabled = false;
+          }
+        })
+        .catch(function () {
+          showToast('Sign out failed — check your connection and try again', 'error');
+          logoutBtn.disabled = false;
+        });
       return;
     }
     var delBtn = e.target.closest('[data-delete-endpoint]');
@@ -808,17 +820,17 @@
       var resEl = document.getElementById('codeintel-results');
       if (!q) return;
       if (resEl) resEl.innerHTML = '<div class="alert alert-info">Searching repository...</div>';
-      fetch('/api/v1/repos/' + owner + '/' + repo + '/semantic/' + encodeURIComponent(ref) + '?q=' + encodeURIComponent(q) + '&limit=12', { credentials: 'same-origin' })
+      fetch('/api/v1/repos/' + owner + '/' + repo + '/semantic/' + encodeURIComponent(ref) + '?q=' + encodeURIComponent(q) + '&top=12', { credentials: 'same-origin' })
         .then(function (r) { return r.json().then(function (d) { return { ok: r.ok, status: r.status, d: d }; }); })
         .then(function (res) {
-          if (!res.ok) { if (resEl) resEl.innerHTML = '<div class="alert alert-warning">' + esc(res.d.error || ('HTTP ' + res.status)) + '</div>'; return; }
-          var hits = res.d.hits || res.d.results || [];
+          if (!res.ok) { if (resEl) resEl.innerHTML = '<div class="alert alert-warning">' + esc((res.d && res.d.error) || ('HTTP ' + res.status)) + '</div>'; return; }
+          var hits = Array.isArray(res.d) ? res.d : ((res.d && (res.d.hits || res.d.results)) || []);
           if (!hits.length) { if (resEl) resEl.innerHTML = '<div class="alert">No semantic matches for "' + esc(q) + '".</div>'; return; }
           if (resEl) resEl.innerHTML = hits.map(function (h) {
             var p = h.file || h.path || '';
             var line = h.start_line || h.line || 1;
             return '<div class="card card-padded" style="margin-bottom:0.6rem"><div class="row-between">' +
-              '<a class="mono" style="color:var(--primary);font-weight:600" href="/' + esc(owner) + '/' + esc(repo) + '/code/' + esc(p) + '#L' + line + '">' + esc(p) + ':' + line + '</a>' +
+              '<a class="mono" style="color:var(--primary);font-weight:600" href="/' + esc(owner) + '/' + esc(repo) + '/code/' + esc(p) + '?ref=' + encodeURIComponent(ref) + '#L' + line + '">' + esc(p) + ':' + line + '</a>' +
               '<span class="badge badge-primary">' + esc(h.name || h.kind || 'match') + ' · ' + Number(h.score || 0).toFixed(3) + '</span></div>' +
               (h.signature ? '<div class="mono" style="font-size:0.78rem;color:var(--muted-fg);margin-top:0.35rem">' + esc(h.signature) + '</div>' : '') +
               '</div>';
@@ -837,12 +849,14 @@
       fetch('/api/v1/repos/' + o2 + '/' + r2 + '/context/' + encodeURIComponent(rf2), {
         method: 'POST', credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ query: query, token_budget: budget })
+        body: JSON.stringify({ query: query, budget_tokens: budget })
       }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
         .then(function (res) {
-          if (!res.ok) { if (out) out.innerHTML = '<div class="alert alert-warning">' + esc(res.d.error || 'Context packing failed') + '</div>'; return; }
+          if (!res.ok) { if (out) out.innerHTML = '<div class="alert alert-warning">' + esc((res.d && res.d.error) || 'Context packing failed') + '</div>'; return; }
           var txt = JSON.stringify(res.d, null, 2);
-          if (out) out.innerHTML = '<div class="row-between" style="margin-bottom:0.5rem"><span class="badge badge-success">Packed ' + (res.d.used_tokens || 0) + ' / ' + budget + ' tokens</span>' +
+          var used = (res.d && (res.d.budget_used != null ? res.d.budget_used : res.d.used_tokens)) || 0;
+          var cap = (res.d && res.d.budget_tokens) || budget;
+          if (out) out.innerHTML = '<div class="row-between" style="margin-bottom:0.5rem"><span class="badge badge-success">Packed ' + used + ' / ' + cap + ' tokens</span>' +
             '<button type="button" class="btn btn-sm" data-copy="' + esc(txt) + '">Copy Bundle JSON</button></div>' +
             '<pre class="mono" style="max-height:280px;overflow:auto;font-size:0.76rem;padding:0.75rem;background:var(--code-bg);border:1px solid var(--border);border-radius:8px">' + esc(txt) + '</pre>';
         });
@@ -861,11 +875,14 @@
         body: JSON.stringify({ pattern: pattern, language: lang })
       }).then(function (r) { return r.json().then(function (d) { return { ok: r.ok, d: d }; }); })
         .then(function (res) {
-          if (!res.ok) { if (out3) out3.innerHTML = '<div class="alert alert-error">' + esc(res.d.error || 'Search failed') + '</div>'; return; }
-          var matches = res.d.matches || [];
+          if (!res.ok) { if (out3) out3.innerHTML = '<div class="alert alert-error">' + esc((res.d && res.d.error) || 'Search failed') + '</div>'; return; }
+          var matches = Array.isArray(res.d) ? res.d : ((res.d && (res.d.results || res.d.matches)) || []);
           if (!matches.length) { if (out3) out3.innerHTML = '<div class="alert">No structural AST matches found.</div>'; return; }
           if (out3) out3.innerHTML = matches.slice(0, 30).map(function (m) {
-            return '<div class="card card-padded" style="margin-bottom:0.5rem"><a class="mono" style="color:var(--primary);font-weight:600" href="/' + esc(o3) + '/' + esc(r3) + '/code/' + esc(m.file || m.path) + '#L' + (m.line || m.start_line || 1) + '">' + esc(m.file || m.path) + ':' + (m.line || m.start_line || 1) + '</a><pre class="mono" style="margin:0.35rem 0 0;font-size:0.78rem">' + esc(m.text || m.match || '') + '</pre></div>';
+            var p = m.file || m.path || '';
+            var line = m.start_line || m.line || 1;
+            var snippet = m.matched_code || m.text || m.match || '';
+            return '<div class="card card-padded" style="margin-bottom:0.5rem"><a class="mono" style="color:var(--primary);font-weight:600" href="/' + esc(o3) + '/' + esc(r3) + '/code/' + esc(p) + '?ref=' + encodeURIComponent(rf3) + '#L' + line + '">' + esc(p) + ':' + line + '</a><pre class="mono" style="margin:0.35rem 0 0;font-size:0.78rem">' + esc(snippet) + '</pre></div>';
           }).join('');
         });
       return;

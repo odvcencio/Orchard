@@ -51,8 +51,12 @@ func TestCreateRepoEnforcesPublicLaunchLimits(t *testing.T) {
 }
 
 func TestRegisterRequiresEmailVerificationWhenConfigured(t *testing.T) {
+	var deliveredMagicToken string
 	server, _ := setupTestServerWithOptions(t, api.ServerOptions{
 		RequireVerifiedEmail: true,
+		MagicLinkSink: func(_ string, token string) {
+			deliveredMagicToken = token
+		},
 	})
 	ts := httptest.NewServer(server)
 	defer ts.Close()
@@ -80,11 +84,14 @@ func TestRegisterRequiresEmailVerificationWhenConfigured(t *testing.T) {
 	if !regPayload.RequiresEmailVerification {
 		t.Fatalf("expected requires_email_verification=true, got false")
 	}
-	if strings.TrimSpace(regPayload.MagicToken) == "" {
-		t.Fatal("expected register response to include magic_token")
+	if strings.TrimSpace(regPayload.MagicToken) != "" {
+		t.Fatalf("register response must never expose magic_token over HTTP, got %q", regPayload.MagicToken)
+	}
+	if strings.TrimSpace(deliveredMagicToken) == "" {
+		t.Fatal("expected verification token to be delivered to mail sink")
 	}
 
-	verifyReqBody := `{"token":"` + regPayload.MagicToken + `"}`
+	verifyReqBody := `{"token":"` + deliveredMagicToken + `"}`
 	verifyResp, err := http.Post(ts.URL+"/api/v1/auth/magic/verify", "application/json", bytes.NewBufferString(verifyReqBody))
 	if err != nil {
 		t.Fatal(err)

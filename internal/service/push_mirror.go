@@ -18,27 +18,40 @@ import (
 // PushMirrorService manages outbound Git Smart HTTP push mirrors (e.g. GitHub)
 // and automatically syncs them when refs are pushed to Orchard.
 type PushMirrorService struct {
-	db         database.DB
-	repoSvc    *RepoService
-	httpClient *http.Client
-	syncLocks  sync.Map // map[int64]*sync.Mutex (per-repo serialization)
+	db           database.DB
+	repoSvc      *RepoService
+	httpClient   *http.Client
+	secretBox    *SecretBox
+	allowPrivate bool
+	syncLocks    sync.Map // map[int64]*sync.Mutex (per-repo serialization)
 }
 
 func NewPushMirrorService(db database.DB, repoSvc *RepoService) *PushMirrorService {
 	return &PushMirrorService{
 		db:         db,
 		repoSvc:    repoSvc,
-		httpClient: &http.Client{Timeout: 2 * time.Minute},
+		httpClient: NewOutboundHTTPClient(2*time.Minute, false),
 	}
+}
+
+func (s *PushMirrorService) SetEncryptionSecret(secret string) {
+	s.secretBox = NewSecretBox(secret)
+}
+
+func (s *PushMirrorService) SetAllowPrivateOutbound(allow bool) {
+	s.allowPrivate = allow
+	s.httpClient = NewOutboundHTTPClient(2*time.Minute, allow)
 }
 
 func (s *PushMirrorService) SetHTTPClient(c *http.Client) {
 	if c != nil {
 		s.httpClient = c
+		// Custom test clients (e.g. httptest.Server on 127.0.0.1) imply local test destinations.
+		s.allowPrivate = true
 	}
 }
 
-func validateMirrorURL(raw string) (string, error) {
+func validateMirrorURL(raw string, hasCredentials, allowPrivate bool) (string, error) {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
 		return "", fmt.Errorf("remote_url is required")
@@ -47,14 +60,12 @@ func validateMirrorURL(raw string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("invalid remote_url: %w", err)
 	}
-	if u.Scheme != "https" && u.Scheme != "http" {
-		return "", fmt.Errorf("remote_url must use https or http")
-	}
-	if u.Host == "" {
-		return "", fmt.Errorf("remote_url must include a host")
-	}
 	if u.User != nil {
 		return "", fmt.Errorf("embed credentials via auth_token, not in remote_url")
+	}
+	requireHTTPS := hasCredentials && !allowPrivate
+	if err := ValidateOutboundURL(trimmed, requireHTTPS, allowPrivate); err != nil {
+		return "", fmt.Errorf("remote_url: %w", err)
 	}
 	cleaned := strings.TrimRight(trimmed, "/")
 	if !strings.HasSuffix(cleaned, ".git") {
@@ -64,12 +75,21 @@ func validateMirrorURL(raw string) (string, error) {
 }
 
 func (s *PushMirrorService) CreateMirror(ctx context.Context, mirror *models.PushMirror) error {
-	cleanedURL, err := validateMirrorURL(mirror.RemoteURL)
+	rawToken := strings.TrimSpace(mirror.AuthToken)
+	cleanedURL, err := validateMirrorURL(mirror.RemoteURL, rawToken != "", s.allowPrivate)
 	if err != nil {
 		return err
 	}
 	mirror.RemoteURL = cleanedURL
-	mirror.AuthToken = strings.TrimSpace(mirror.AuthToken)
+	if rawToken != "" && s.secretBox != nil {
+		enc, err := s.secretBox.Encrypt(rawToken)
+		if err != nil {
+			return fmt.Errorf("encrypt mirror token: %w", err)
+		}
+		mirror.AuthToken = enc
+	} else {
+		mirror.AuthToken = rawToken
+	}
 	mirror.LastStatus = "pending"
 	mirror.LastError = ""
 	return s.db.CreatePushMirror(ctx, mirror)
@@ -109,16 +129,27 @@ func (s *PushMirrorService) SyncMirror(ctx context.Context, owner, repo string, 
 // SyncRepoAsync mirrors all enabled sync_on_push targets for owner/repo in a
 // detached background goroutine (safe to invoke from post-push hooks).
 func (s *PushMirrorService) SyncRepoAsync(repoID int64, owner, repo string) {
+	s.SyncRepoAsyncWithContext(context.Background(), repoID, owner, repo)
+}
+
+// SyncRepoAsyncWithContext mirrors all enabled sync_on_push targets while
+// preserving tenant context from parentCtx and starting the sync timeout only
+// after the per-repository sync lock is acquired.
+func (s *PushMirrorService) SyncRepoAsyncWithContext(parentCtx context.Context, repoID int64, owner, repo string) {
 	if s == nil || s.db == nil || s.repoSvc == nil {
 		return
 	}
+	baseCtx := context.Background()
+	if tenantID, ok := database.TenantIDFromContext(parentCtx); ok {
+		baseCtx = database.WithTenantID(baseCtx, tenantID)
+	}
 	go func() {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-		defer cancel()
-
 		mu := s.repoLock(repoID)
 		mu.Lock()
 		defer mu.Unlock()
+
+		ctx, cancel := context.WithTimeout(baseCtx, 3*time.Minute)
+		defer cancel()
 
 		mirrors, err := s.db.ListPushMirrors(ctx, repoID)
 		if err != nil || len(mirrors) == 0 {
@@ -145,7 +176,16 @@ func (s *PushMirrorService) syncOneLocked(ctx context.Context, owner, repo strin
 		_ = s.db.UpdatePushMirrorSyncStatus(ctx, mirror.ID, "error", err.Error(), time.Now().UTC())
 		return gitinterop.PushMirrorStats{}, err
 	}
-	stats, err := gitinterop.PushMirrorToRemote(ctx, store, s.db, mirror.RepoID, mirror.RemoteURL, mirror.AuthToken, s.httpClient)
+	authToken := mirror.AuthToken
+	if s.secretBox != nil {
+		decrypted, decErr := s.secretBox.Decrypt(mirror.AuthToken)
+		if decErr != nil {
+			_ = s.db.UpdatePushMirrorSyncStatus(ctx, mirror.ID, "error", "failed to decrypt mirror token", time.Now().UTC())
+			return gitinterop.PushMirrorStats{}, decErr
+		}
+		authToken = decrypted
+	}
+	stats, err := gitinterop.PushMirrorToRemote(ctx, store, s.db, mirror.RepoID, mirror.RemoteURL, authToken, s.httpClient)
 	now := time.Now().UTC()
 	if err != nil {
 		errText := err.Error()

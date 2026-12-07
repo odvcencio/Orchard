@@ -54,12 +54,24 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 	}
 	var matchedGrammars []*service.GrammarRegistration
 
+	const (
+		maxSearchPRIssueRepos = 15
+		maxSearchCodeRepos    = 8
+	)
+	var searchBounded bool
+
 	if u.deps.DB != nil {
 		if repos, err := u.deps.DB.ListPublicRepositoriesPage(r.Context(), "stars", 100, 0); err == nil {
 			allPublicRepos = repos
-			for _, repo := range repos {
+			for i, repo := range repos {
 				if ql == "" || strings.Contains(strings.ToLower(repo.OwnerName+"/"+repo.Name), ql) || strings.Contains(strings.ToLower(repo.Description), ql) {
 					matchedRepos = append(matchedRepos, repo)
+				}
+				if i >= maxSearchPRIssueRepos {
+					if ql != "" && (scope == "all" || scope == "prs" || scope == "issues") {
+						searchBounded = true
+					}
+					continue
 				}
 				if ql != "" && (scope == "all" || scope == "prs") && u.deps.PRSvc != nil {
 					if prs, err := u.deps.PRSvc.List(r.Context(), repo.ID, "", 1, 25); err == nil {
@@ -94,8 +106,9 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 	// Cross-repository symbol + semantic code search (bounded concurrency + timeout).
 	if ql != "" && (scope == "all" || scope == "code") && u.deps.CodeIntelSvc != nil && len(allPublicRepos) > 0 {
 		searchRepos := allPublicRepos
-		if len(searchRepos) > 8 {
-			searchRepos = searchRepos[:8]
+		if len(searchRepos) > maxSearchCodeRepos {
+			searchRepos = searchRepos[:maxSearchCodeRepos]
+			searchBounded = true
 		}
 		searchCtx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
 		defer cancel()
@@ -205,6 +218,11 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 		for _, g := range u.deps.GrammarRegistry.ListAllRegistrations() {
 			if g == nil {
 				continue
+			}
+			if u.deps.CanReadRepo != nil {
+				if _, ok := u.deps.CanReadRepo(r, g.Owner, g.Repo); !ok {
+					continue
+				}
 			}
 			if ql == "" || strings.Contains(strings.ToLower(g.Name), ql) || strings.Contains(strings.ToLower(strings.Join(g.FileExtensions, " ")), ql) || strings.Contains(strings.ToLower(g.Owner+"/"+g.Repo), ql) {
 				matchedGrammars = append(matchedGrammars, g)
@@ -329,6 +347,12 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 				gosx.El("a", gosx.Attrs(gosx.Attr("href", "/docs/languages"), gosx.Attr("class", "btn btn-sm")), gosx.Text("Open Playground")),
 			),
 			gosx.El("table", gosx.Attrs(gosx.Attr("class", "data-table")), gosx.El("tbody", gosx.Fragment(rows...))),
+		))
+	}
+
+	if searchBounded {
+		sections = append(sections, gosx.El("div", gosx.Attrs(gosx.Attr("class", "card card-padded"), gosx.Attr("style", "font-size:0.84rem;color:var(--muted-fg)")),
+			gosx.Text(fmt.Sprintf("Showing results from the top %d public repositories (top %d for live code search). Open a specific repository for exhaustive code, PR, or issue search.", maxSearchPRIssueRepos, maxSearchCodeRepos)),
 		))
 	}
 

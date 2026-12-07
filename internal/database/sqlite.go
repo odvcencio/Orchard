@@ -164,8 +164,48 @@ func (s *SQLiteDB) Migrate(ctx context.Context) error {
 			Name:    "repo_push_mirrors",
 			Apply:   s.migratePushMirrorsSchema,
 		},
+		{
+			Version: 20,
+			Name:    "auth_cleanup_and_job_lease_indexes",
+			Apply:   s.migrateAuthCleanupAndJobLeaseIndexes,
+		},
+		{
+			Version: 21,
+			Name:    "hash_mapping_allow_multi_git_per_got",
+			Apply:   s.migrateHashMappingAllowMultiGitPerGot,
+		},
 	},
 	)
+}
+
+func (s *SQLiteDB) migrateHashMappingAllowMultiGitPerGot(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+CREATE TABLE hash_mapping_new (
+	repo_id INTEGER NOT NULL REFERENCES repositories(id) ON DELETE CASCADE,
+	git_hash TEXT NOT NULL,
+	got_hash TEXT NOT NULL,
+	object_type TEXT NOT NULL,
+	PRIMARY KEY (repo_id, git_hash)
+);
+INSERT OR IGNORE INTO hash_mapping_new (repo_id, git_hash, got_hash, object_type)
+SELECT repo_id, git_hash, got_hash, object_type FROM hash_mapping;
+DROP TABLE hash_mapping;
+ALTER TABLE hash_mapping_new RENAME TO hash_mapping;
+CREATE INDEX IF NOT EXISTS idx_hash_mapping_git ON hash_mapping(repo_id, git_hash);
+CREATE INDEX IF NOT EXISTS idx_hash_mapping_got ON hash_mapping(repo_id, got_hash);
+`)
+	return err
+}
+
+func (s *SQLiteDB) migrateAuthCleanupAndJobLeaseIndexes(ctx context.Context, tx *sql.Tx) error {
+	_, err := tx.ExecContext(ctx, `
+CREATE INDEX IF NOT EXISTS idx_magic_link_tokens_expires_at ON magic_link_tokens(expires_at);
+CREATE INDEX IF NOT EXISTS idx_ssh_auth_challenges_expires_at ON ssh_auth_challenges(expires_at);
+CREATE INDEX IF NOT EXISTS idx_webauthn_sessions_expires_at ON webauthn_sessions(expires_at);
+CREATE INDEX IF NOT EXISTS idx_indexing_jobs_status_started ON indexing_jobs(status, started_at);
+CREATE INDEX IF NOT EXISTS idx_webhook_delivery_jobs_status_started ON webhook_delivery_jobs(status, started_at);
+`)
+	return err
 }
 
 func (s *SQLiteDB) migrateLegacySchema(ctx context.Context, tx *sql.Tx) error {
@@ -984,8 +1024,7 @@ CREATE TABLE IF NOT EXISTS hash_mapping (
 	git_hash TEXT NOT NULL,
 	got_hash TEXT NOT NULL,
 	object_type TEXT NOT NULL,
-	PRIMARY KEY (repo_id, git_hash),
-	UNIQUE (repo_id, got_hash)
+	PRIMARY KEY (repo_id, git_hash)
 );
 
 CREATE TABLE IF NOT EXISTS commit_metadata (

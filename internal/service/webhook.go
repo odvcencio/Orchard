@@ -11,7 +11,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -33,10 +32,11 @@ type webhookDB interface {
 }
 
 type WebhookService struct {
-	db     webhookDB
-	client *http.Client
-	pqcMu  sync.RWMutex
-	pqcKey *pqc.HybridPrivateKey
+	db                   webhookDB
+	client               *http.Client
+	allowPrivateOutbound bool
+	pqcMu                sync.RWMutex
+	pqcKey               *pqc.HybridPrivateKey
 }
 
 const (
@@ -50,13 +50,17 @@ const (
 func NewWebhookService(db webhookDB) *WebhookService {
 	pqcKey, _, _ := pqc.GenerateHybridKeypair()
 	return &WebhookService{
-		db: db,
-		client: &http.Client{
-			Timeout:   5 * time.Second,
-			Transport: pqc.NewHTTPRoundTripper(),
-		},
+		db:     db,
+		client: NewOutboundHTTPClient(5*time.Second, false),
 		pqcKey: pqcKey,
 	}
+}
+
+// SetAllowPrivateOutbound controls whether webhook URLs may target loopback or
+// private/link-local addresses (disabled by default to prevent SSRF).
+func (s *WebhookService) SetAllowPrivateOutbound(allow bool) {
+	s.allowPrivateOutbound = allow
+	s.client = NewOutboundHTTPClient(5*time.Second, allow)
 }
 
 // InitPQCKey loads a persisted webhook PQC signing key from keyPath, or
@@ -114,9 +118,8 @@ func (s *WebhookService) CreateWebhook(ctx context.Context, hook *models.Webhook
 	if hook.URL == "" {
 		return fmt.Errorf("url is required")
 	}
-	u, err := url.Parse(hook.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("url must be a valid HTTP or HTTPS URL")
+	if err := ValidateOutboundURL(hook.URL, false, s.allowPrivateOutbound); err != nil {
+		return fmt.Errorf("invalid webhook url: %w", err)
 	}
 	hook.Events = normalizeWebhookEvents(hook.Events)
 	hook.EventsCSV = strings.Join(hook.Events, ",")

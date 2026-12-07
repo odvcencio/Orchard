@@ -9,6 +9,7 @@ import (
 	"path"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/orchard/internal/auth"
@@ -124,13 +125,17 @@ func (s *SSHServer) Close() error {
 	return s.listener.Close()
 }
 
+const sshHandshakeTimeout = 30 * time.Second
+
 func (s *SSHServer) handleConn(conn net.Conn) {
 	defer conn.Close()
 
+	_ = conn.SetDeadline(time.Now().Add(sshHandshakeTimeout))
 	sshConn, chans, reqs, err := ssh.NewServerConn(conn, s.config)
 	if err != nil {
 		return
 	}
+	_ = conn.SetDeadline(time.Time{})
 	defer sshConn.Close()
 
 	go ssh.DiscardRequests(reqs)

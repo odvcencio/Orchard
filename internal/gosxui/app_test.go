@@ -271,7 +271,6 @@ func TestGoSXRepoCode_HighlightsBespokeRepoGrammarOnFirstView(t *testing.T) {
 		"/alice/zest-dsl/commits/" + string(commitHash),
 		"/alice/zest-dsl/actions",
 		"/alice/zest-dsl/releases",
-		"/alice/zest-dsl/settings",
 		"/search?q=zest",
 	} {
 		r2 := httptest.NewRecorder()
@@ -279,5 +278,12 @@ func TestGoSXRepoCode_HighlightsBespokeRepoGrammarOnFirstView(t *testing.T) {
 		if r2.Code != http.StatusOK {
 			t.Errorf("GET %s: status=%d want=200", p, r2.Code)
 		}
+	}
+
+	// Anonymous user must NOT see repo settings (webhooks, mirrors, collaborators).
+	settingsRec := httptest.NewRecorder()
+	srv.ServeHTTP(settingsRec, httptest.NewRequest(http.MethodGet, "/alice/zest-dsl/settings", nil))
+	if settingsRec.Code != http.StatusForbidden {
+		t.Errorf("anonymous GET /alice/zest-dsl/settings: status=%d want=403", settingsRec.Code)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"log/slog"
 	"os"
 	"path"
@@ -731,11 +732,28 @@ func (gr *GrammarRegistry) buildCandidate(
 	}
 
 	// Partition extensions into globally safe (non-colliding with built-ins) vs repo-scoped.
+	isPrivateRepo := false
+	if gr.browse != nil && gr.browse.repoSvc != nil {
+		if repoModel, err := gr.browse.repoSvc.Get(ctx, owner, repo); err == nil && repoModel != nil && repoModel.IsPrivate {
+			isPrivateRepo = true
+		}
+	}
+
 	var globalExts []string
-	for _, ext := range fileExtensions {
-		if !gr.builtinExts[ext] {
+	if !isPrivateRepo {
+		gr.mu.RLock()
+		for _, ext := range fileExtensions {
+			if gr.builtinExts[ext] {
+				continue
+			}
+			// Never allow one repository to hijack an extension already claimed
+			// globally by another repository.
+			if existing := gr.byExt[ext]; existing != nil && (existing.Owner != owner || existing.Repo != repo) {
+				continue
+			}
 			globalExts = append(globalExts, ext)
 		}
+		gr.mu.RUnlock()
 	}
 
 	reg := &GrammarRegistration{
@@ -1574,10 +1592,18 @@ func (gr *GrammarRegistry) restoreOneGrammar(p persistedGrammar) *GrammarRegistr
 	}
 
 	var globalExts []string
-	for _, ext := range exts {
-		if !gr.builtinExts[ext] {
+	if !p.RepoScopedOnly {
+		gr.mu.RLock()
+		for _, ext := range exts {
+			if gr.builtinExts[ext] {
+				continue
+			}
+			if existing := gr.byExt[ext]; existing != nil && (existing.Owner != p.Owner || existing.Repo != p.Repo) {
+				continue
+			}
 			globalExts = append(globalExts, ext)
 		}
+		gr.mu.RUnlock()
 	}
 
 	extends := p.Extends
@@ -1642,16 +1668,25 @@ func loadLanguageFromBlob(name string, data []byte) (*gotreesitter.Language, err
 		return lang, nil
 	}
 
-	// Fallback: legacy gzip-gob grammar.bin format.
+	// Fallback: legacy gzip-gob grammar.bin format with a strict decompressed
+	// byte cap to prevent decompression bombs.
+	const maxLegacyGrammarGobBytes = 32 << 20
 	gzr, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
 		return nil, fmt.Errorf("open grammar blob: %w", err)
 	}
 	defer gzr.Close()
 
+	limited := &io.LimitedReader{R: gzr, N: maxLegacyGrammarGobBytes + 1}
 	var lang gotreesitter.Language
-	if err := gob.NewDecoder(gzr).Decode(&lang); err != nil {
+	if err := gob.NewDecoder(limited).Decode(&lang); err != nil {
+		if limited.N == 0 {
+			return nil, fmt.Errorf("decode grammar blob: decompressed payload exceeds %d byte limit", maxLegacyGrammarGobBytes)
+		}
 		return nil, fmt.Errorf("decode grammar blob: %w", err)
+	}
+	if limited.N == 0 {
+		return nil, fmt.Errorf("decode grammar blob: decompressed payload exceeds %d byte limit", maxLegacyGrammarGobBytes)
 	}
 
 	gotreesitter.RepairNoLookaheadLexModes(&lang)

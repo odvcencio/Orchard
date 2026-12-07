@@ -9,30 +9,47 @@ import (
 	"testing"
 
 	"github.com/odvcencio/graft/pkg/pqc"
+	"github.com/odvcencio/orchard/internal/api"
 )
 
 func TestPQCPostureAndKeygenEndpoints(t *testing.T) {
 	srv, _ := setupTestServer(t)
 
-	// 1. Public PQC posture endpoint & security headers.
+	// 1a. Reverse-proxy mode (TLSEnabled=false) does not falsely claim Orchard-terminated PQC TLS.
 	req := httptest.NewRequest(http.MethodGet, "/api/v1/security/pqc", nil)
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 for /api/v1/security/pqc, got %d: %s", rec.Code, rec.Body.String())
 	}
-	if got := rec.Header().Get("X-Orchard-PQC-KEM"); got != "X25519MLKEM768" {
-		t.Fatalf("expected X-Orchard-PQC-KEM=X25519MLKEM768, got %q", got)
+	if got := rec.Header().Get("X-Orchard-PQC-KEM"); got != "" {
+		t.Fatalf("expected empty X-Orchard-PQC-KEM when TLS is delegated to proxy, got %q", got)
 	}
 	var posture map[string]any
 	if err := json.Unmarshal(rec.Body.Bytes(), &posture); err != nil {
 		t.Fatalf("decode posture: %v", err)
 	}
-	if posture["tls_kem"] != "X25519MLKEM768" || posture["commit_signing_algorithm"] != pqc.HybridAlgorithm {
-		t.Fatalf("unexpected posture payload: %+v", posture)
+	if posture["tls_termination"] != "reverse-proxy" || posture["tls_kem"] != "delegated-to-proxy" || posture["commit_signing_algorithm"] != pqc.HybridAlgorithm {
+		t.Fatalf("unexpected reverse-proxy posture payload: %+v", posture)
 	}
 	if fp, _ := posture["webhook_pqc_fingerprint"].(string); !strings.HasPrefix(fp, "PQC-SHA256:") {
 		t.Fatalf("expected webhook PQC fingerprint, got %q", fp)
+	}
+
+	// 1b. Native TLS mode (TLSEnabled=true) advertises X25519MLKEM768.
+	tlsSrv, _ := setupTestServerWithOptions(t, api.ServerOptions{TLSEnabled: true})
+	tlsReq := httptest.NewRequest(http.MethodGet, "/api/v1/security/pqc", nil)
+	tlsRec := httptest.NewRecorder()
+	tlsSrv.ServeHTTP(tlsRec, tlsReq)
+	if got := tlsRec.Header().Get("X-Orchard-PQC-KEM"); got != "X25519MLKEM768" {
+		t.Fatalf("expected X-Orchard-PQC-KEM=X25519MLKEM768 with TLSEnabled=true, got %q", got)
+	}
+	var tlsPosture map[string]any
+	if err := json.Unmarshal(tlsRec.Body.Bytes(), &tlsPosture); err != nil {
+		t.Fatalf("decode tls posture: %v", err)
+	}
+	if tlsPosture["tls_termination"] != "orchard-native" || tlsPosture["tls_kem"] != "X25519MLKEM768" {
+		t.Fatalf("unexpected native TLS posture payload: %+v", tlsPosture)
 	}
 
 	// 2. Register user & generate PQC key via 1-click endpoint.

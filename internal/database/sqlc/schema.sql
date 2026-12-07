@@ -392,8 +392,7 @@ CREATE TABLE hash_mapping (
     git_hash TEXT NOT NULL,
     got_hash TEXT NOT NULL,
     object_type TEXT NOT NULL,
-    PRIMARY KEY (repo_id, git_hash),
-    UNIQUE (repo_id, got_hash)
+    PRIMARY KEY (repo_id, git_hash)
 );
 
 CREATE TABLE commit_metadata (

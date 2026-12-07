@@ -36,23 +36,32 @@ const migrationAdvisoryLockID = 7_299_143_810 // arbitrary stable int
 func Run(ctx context.Context, db *sql.DB, driver string, migrations []Migration) error {
 	ensureSQL, insertSQL := sqlForDriver(driver)
 
-	if _, err := db.ExecContext(ctx, ensureSQL); err != nil {
-		return fmt.Errorf("ensure schema_migrations table: %w", err)
+	// Pin a single database connection so the PostgreSQL session-level advisory
+	// lock, schema_migrations creation, and migration transactions all execute
+	// on the same session and pg_advisory_unlock always releases the right lock.
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire migration connection: %w", err)
 	}
+	defer conn.Close()
 
-	// Acquire session-level advisory lock to prevent concurrent migration runs.
-	// pg_advisory_lock blocks until the lock is available; released on disconnect.
-	if _, err := db.ExecContext(ctx,
+	// Acquire session-level advisory lock BEFORE creating schema_migrations so
+	// concurrent replicas cannot race on CREATE TABLE IF NOT EXISTS or DDL.
+	if _, err := conn.ExecContext(ctx,
 		`SELECT pg_advisory_lock($1)`, migrationAdvisoryLockID); err != nil {
 		// Non-postgres backends (SQLite) don't support advisory locks — skip.
 		if !isUnsupportedFunctionError(err) {
 			return fmt.Errorf("acquire migration lock: %w", err)
 		}
 	} else {
-		defer db.ExecContext(ctx, `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockID) //nolint:errcheck
+		defer conn.ExecContext(context.Background(), `SELECT pg_advisory_unlock($1)`, migrationAdvisoryLockID) //nolint:errcheck
 	}
 
-	applied, err := loadApplied(ctx, db)
+	if _, err := conn.ExecContext(ctx, ensureSQL); err != nil {
+		return fmt.Errorf("ensure schema_migrations table: %w", err)
+	}
+
+	applied, err := loadApplied(ctx, conn)
 	if err != nil {
 		return err
 	}
@@ -62,7 +71,7 @@ func Run(ctx context.Context, db *sql.DB, driver string, migrations []Migration)
 			continue
 		}
 
-		tx, err := db.BeginTx(ctx, nil)
+		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return fmt.Errorf("begin migration %d: %w", m.Version, err)
 		}
@@ -91,8 +100,8 @@ func applyMigration(ctx context.Context, tx *sql.Tx, m Migration) error {
 	return err
 }
 
-func loadApplied(ctx context.Context, db *sql.DB) (map[int]struct{}, error) {
-	rows, err := db.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version`)
+func loadApplied(ctx context.Context, conn *sql.Conn) (map[int]struct{}, error) {
+	rows, err := conn.QueryContext(ctx, `SELECT version FROM schema_migrations ORDER BY version`)
 	if err != nil {
 		return nil, fmt.Errorf("list applied migrations: %w", err)
 	}

@@ -2,19 +2,21 @@ package mcp
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/textproto"
 	"strconv"
+	"strings"
 	"time"
 )
 
 const (
 	prIntelligenceTool = "orchard_pr_intelligence"
 	coordStatusTool    = "orchard_coord_status"
+	maxMCPMessageSize  = 10 << 20
 )
 
 type rpcRequest struct {
@@ -41,26 +43,18 @@ type toolReply struct {
 	Meta    map[string]any      `json:"_meta"`
 }
 
-// RunStdio runs the MCP server using the Orchard CLI's Content-Length framing.
+// RunStdio runs the MCP server over stdin/stdout, automatically supporting both
+// newline-delimited JSON (standard MCP stdio transport) and Content-Length
+// framing (LSP-style framing) and replying in the same wire framing received.
 func RunStdio(svc *Service, in io.Reader, out io.Writer, _ io.Writer) error {
 	reader := bufio.NewReader(in)
-	headers := textproto.NewReader(reader)
 	for {
-		header, err := headers.ReadMIMEHeader()
-		if errors.Is(err, io.EOF) && len(header) == 0 {
+		body, useContentLength, err := readMCPMessage(reader)
+		if errors.Is(err, io.EOF) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("read MCP headers: %w", err)
-		}
-		size, err := strconv.Atoi(header.Get("Content-Length"))
-		const maxMessageSize = 10 << 20
-		if err != nil || size <= 0 || size > maxMessageSize {
-			return fmt.Errorf("invalid MCP content length %q", header.Get("Content-Length"))
-		}
-		body := make([]byte, size)
-		if _, err := io.ReadFull(reader, body); err != nil {
-			return fmt.Errorf("read MCP request: %w", err)
+			return err
 		}
 		response := rpcResponse{JSONRPC: "2.0"}
 		var req rpcRequest
@@ -80,9 +74,86 @@ func RunStdio(svc *Service, in io.Reader, out io.Writer, _ io.Writer) error {
 		if err != nil {
 			return fmt.Errorf("encode MCP response: %w", err)
 		}
-		if _, err := fmt.Fprintf(out, "Content-Length: %d\r\n\r\n%s", len(data), data); err != nil {
-			return fmt.Errorf("write MCP response: %w", err)
+		if useContentLength {
+			if _, err := fmt.Fprintf(out, "Content-Length: %d\r\n\r\n%s", len(data), data); err != nil {
+				return fmt.Errorf("write MCP response: %w", err)
+			}
+		} else {
+			if _, err := fmt.Fprintf(out, "%s\n", data); err != nil {
+				return fmt.Errorf("write MCP response: %w", err)
+			}
 		}
+	}
+}
+
+func readMCPMessage(reader *bufio.Reader) ([]byte, bool, error) {
+	for {
+		line, err := reader.ReadBytes('\n')
+		if err != nil {
+			if errors.Is(err, io.EOF) && len(bytes.TrimSpace(line)) == 0 {
+				return nil, false, io.EOF
+			}
+			if !errors.Is(err, io.EOF) {
+				return nil, false, fmt.Errorf("read MCP message: %w", err)
+			}
+		}
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) == 0 {
+			if errors.Is(err, io.EOF) {
+				return nil, false, io.EOF
+			}
+			continue
+		}
+		if len(trimmed) > maxMCPMessageSize {
+			return nil, false, fmt.Errorf("MCP message exceeds %d byte limit", maxMCPMessageSize)
+		}
+		// Standard MCP stdio transport: newline-delimited JSON-RPC object or batch.
+		if trimmed[0] == '{' || trimmed[0] == '[' {
+			return trimmed, false, nil
+		}
+
+		// Legacy Content-Length header framing.
+		contentLength := -1
+		parseHeader := func(rawLine string) error {
+			colon := strings.IndexByte(rawLine, ':')
+			if colon < 0 {
+				return fmt.Errorf("read MCP headers: malformed header %q", rawLine)
+			}
+			key := strings.TrimSpace(rawLine[:colon])
+			val := strings.TrimSpace(rawLine[colon+1:])
+			if strings.EqualFold(key, "Content-Length") {
+				size, convErr := strconv.Atoi(val)
+				if convErr != nil || size <= 0 || size > maxMCPMessageSize {
+					return fmt.Errorf("invalid MCP content length %q", val)
+				}
+				contentLength = size
+			}
+			return nil
+		}
+		if hdrErr := parseHeader(string(trimmed)); hdrErr != nil {
+			return nil, true, hdrErr
+		}
+		for {
+			hdrLine, hdrReadErr := reader.ReadString('\n')
+			if hdrReadErr != nil {
+				return nil, true, fmt.Errorf("read MCP headers: %w", hdrReadErr)
+			}
+			hdrTrimmed := strings.TrimSpace(hdrLine)
+			if hdrTrimmed == "" {
+				break
+			}
+			if hdrErr := parseHeader(hdrTrimmed); hdrErr != nil {
+				return nil, true, hdrErr
+			}
+		}
+		if contentLength <= 0 {
+			return nil, true, fmt.Errorf("invalid MCP content length \"\"")
+		}
+		body := make([]byte, contentLength)
+		if _, readErr := io.ReadFull(reader, body); readErr != nil {
+			return nil, true, fmt.Errorf("read MCP request: %w", readErr)
+		}
+		return body, true, nil
 	}
 }
 

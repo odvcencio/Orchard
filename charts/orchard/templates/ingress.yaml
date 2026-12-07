@@ -25,6 +25,7 @@ spec:
     - host: {{ .Values.ingress.host }}
       http:
         paths:
+          {{- if gt (int .Values.frontend.replicas) 0 }}
           - path: /api
             pathType: Prefix
             backend:
@@ -39,7 +40,21 @@ spec:
                 name: {{ include "orchard.fullname" . }}-api
                 port:
                   number: 3000
+          - path: /readyz
+            pathType: Exact
+            backend:
+              service:
+                name: {{ include "orchard.fullname" . }}-api
+                port:
+                  number: 3000
           - path: /graft/
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "orchard.fullname" . }}-api
+                port:
+                  number: 3000
+          - path: /git/
             pathType: Prefix
             backend:
               service:
@@ -53,4 +68,13 @@ spec:
                 name: {{ include "orchard.fullname" . }}-frontend
                 port:
                   number: 3001
+          {{- else }}
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "orchard.fullname" . }}-api
+                port:
+                  number: 3000
+          {{- end }}
 {{- end }}

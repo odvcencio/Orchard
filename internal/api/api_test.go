@@ -185,7 +185,12 @@ func TestAuthCapabilitiesNoPasswordAuth(t *testing.T) {
 }
 
 func TestMagicLinkAuthFlow(t *testing.T) {
-	server, _ := setupTestServer(t)
+	var deliveredToken string
+	server, _ := setupTestServerWithOptions(t, api.ServerOptions{
+		MagicLinkSink: func(_ string, token string) {
+			deliveredToken = token
+		},
+	})
 	ts := httptest.NewServer(server)
 	defer ts.Close()
 
@@ -218,11 +223,14 @@ func TestMagicLinkAuthFlow(t *testing.T) {
 	if !requestResp.Sent {
 		t.Fatal("expected sent=true")
 	}
-	if requestResp.Token == "" {
-		t.Fatal("expected magic token in response for local/dev mode")
+	if requestResp.Token != "" {
+		t.Fatalf("magic link response must never leak token over HTTP, got %q", requestResp.Token)
+	}
+	if deliveredToken == "" {
+		t.Fatal("expected magic token delivered to mail sink")
 	}
 
-	verifyBody := fmt.Sprintf(`{"token":"%s"}`, requestResp.Token)
+	verifyBody := fmt.Sprintf(`{"token":"%s"}`, deliveredToken)
 	resp, err = http.Post(ts.URL+"/api/v1/auth/magic/verify", "application/json", bytes.NewBufferString(verifyBody))
 	if err != nil {
 		t.Fatal(err)
@@ -949,8 +957,9 @@ func TestCORSPreflightReturnsHeaders(t *testing.T) {
 	if resp.StatusCode != http.StatusNoContent {
 		t.Fatalf("cors preflight: expected 204, got %d", resp.StatusCode)
 	}
-	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "https://example.test" {
-		t.Fatalf("cors preflight: expected allow-origin 'https://example.test', got %q", got)
+	// Empty CORS allowlist must remain same-origin only (never reflect arbitrary credentialed origins).
+	if got := resp.Header.Get("Access-Control-Allow-Origin"); got != "" {
+		t.Fatalf("cors preflight with empty allowlist: expected empty allow-origin, got %q", got)
 	}
 	if got := resp.Header.Get("Access-Control-Allow-Methods"); !strings.Contains(got, "POST") {
 		t.Fatalf("cors preflight: expected POST in allow-methods, got %q", got)
@@ -5648,7 +5657,7 @@ func TestMergeEndpointSupportsSquashAndDeletesSourceBranch(t *testing.T) {
 }
 
 func TestWebhookPingRetriesAndRedelivery(t *testing.T) {
-	server, _ := setupTestServer(t)
+	server, _ := setupTestServerWithOptions(t, api.ServerOptions{AllowPrivateOutbound: true})
 	ts := httptest.NewServer(server)
 	defer ts.Close()
 
@@ -5803,7 +5812,7 @@ func TestWebhookPingRetriesAndRedelivery(t *testing.T) {
 }
 
 func TestPullRequestWebhookIncludesEntityChanges(t *testing.T) {
-	server, db := setupTestServer(t)
+	server, db := setupTestServerWithOptions(t, api.ServerOptions{AllowPrivateOutbound: true})
 	ts := httptest.NewServer(server)
 	defer ts.Close()
 

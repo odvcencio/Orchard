@@ -38,7 +38,13 @@ ingress:
   tlsSecret: ""
   annotations: {}
 
+ssh:
+  enabled: false
+  port: 2222
+
 config:
+  mode: self-hosted
+  baseURL: ""
   database:
     driver: postgres
   cors:

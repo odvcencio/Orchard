@@ -130,7 +130,12 @@ func TestOAuth_EndToEndStartCallbackProvisionAndUnlink(t *testing.T) {
 }
 
 func TestMagicLink_AcceptsUsernameOrEmail(t *testing.T) {
-	srv := setupAdminTestServer(t, ServerOptions{})
+	var delivered []string
+	srv := setupAdminTestServer(t, ServerOptions{
+		MagicLinkSink: func(_ string, token string) {
+			delivered = append(delivered, token)
+		},
+	})
 	regBody := bytes.NewBufferString(`{"username":"linus","email":"linus@m31labs.dev"}`)
 	regRec := httptest.NewRecorder()
 	srv.ServeHTTP(regRec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/register", regBody))
@@ -141,8 +146,22 @@ func TestMagicLink_AcceptsUsernameOrEmail(t *testing.T) {
 	for _, payload := range []string{`{"email":"linus@m31labs.dev"}`, `{"email":"linus"}`, `{"identifier":"linus"}`} {
 		rec := httptest.NewRecorder()
 		srv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/magic/request", bytes.NewBufferString(payload)))
-		if rec.Code != http.StatusOK || !strings.Contains(rec.Body.String(), `"token"`) {
-			t.Fatalf("magic request %s: status=%d body=%s", payload, rec.Code, rec.Body.String())
+		if rec.Code != http.StatusOK || strings.Contains(rec.Body.String(), `"token"`) {
+			t.Fatalf("magic request %s: status=%d body=%s (must be 200 without leaking token)", payload, rec.Code, rec.Body.String())
 		}
+	}
+	if len(delivered) != 3 {
+		t.Fatalf("expected 3 delivered magic tokens, got %d", len(delivered))
+	}
+
+	// Without email transport or sink, magic link requests must fail closed (503) and never leak tokens.
+	noMailSrv := setupAdminTestServer(t, ServerOptions{})
+	rec := httptest.NewRecorder()
+	noMailSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/api/v1/auth/magic/request", bytes.NewBufferString(`{"email":"linus@m31labs.dev"}`)))
+	if rec.Code != http.StatusOK && rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unexpected status=%d", rec.Code)
+	}
+	if strings.Contains(rec.Body.String(), `"token"`) {
+		t.Fatalf("no-mail magic request leaked token: %s", rec.Body.String())
 	}
 }

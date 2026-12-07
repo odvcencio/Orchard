@@ -55,8 +55,10 @@ const (
 )
 
 type MergeOptions struct {
-	Method             string
-	DeleteSourceBranch bool
+	Method               string
+	DeleteSourceBranch   bool
+	ExpectedSourceCommit object.Hash
+	ExpectedTargetCommit object.Hash
 }
 
 // MergeConflictError reports file paths that have unresolved merge conflicts.
@@ -465,9 +467,19 @@ func (s *PRService) Merge(ctx context.Context, owner, repo string, pr *models.Pu
 	if err != nil {
 		return "", false, apperr.Newf(apperr.Conflict, err, "source branch %s not found", pr.SourceBranch)
 	}
+	if opts.ExpectedSourceCommit != "" && srcHash != opts.ExpectedSourceCommit {
+		return "", false, apperr.Newf(apperr.Conflict, nil, "source branch %s moved since merge-gate evaluation (expected %s, got %s); refresh and retry", pr.SourceBranch, opts.ExpectedSourceCommit, srcHash)
+	}
 	tgtHash, err := store.Refs.Get("heads/" + pr.TargetBranch)
 	if err != nil {
 		return "", false, apperr.Newf(apperr.Conflict, err, "target branch %s not found", pr.TargetBranch)
+	}
+	if opts.ExpectedTargetCommit != "" && tgtHash != opts.ExpectedTargetCommit {
+		return "", false, &TargetBranchMovedError{
+			Branch:   pr.TargetBranch,
+			Expected: opts.ExpectedTargetCommit,
+			Actual:   tgtHash,
+		}
 	}
 
 	baseHash, err := s.findMergeBaseCached(ctx, pr.RepoID, store.Objects, tgtHash, srcHash)
@@ -688,14 +700,16 @@ func (s *PRService) finalizeMerge(
 	*pr = mergedPR
 
 	// Keep merge commits aligned with push paths by indexing lineage and code intel.
+	// The merge ref and PR record are already committed above, so post-commit
+	// indexing errors must be logged rather than reporting the merge as failed.
 	if s.lineageSvc != nil {
 		if err := s.lineageSvc.IndexCommit(ctx, pr.RepoID, store, mergeCommitHash); err != nil {
-			return "", false, fmt.Errorf("index merge commit lineage: %w", err)
+			slog.Warn("post-merge lineage indexing failed", "error", err, "repo_id", pr.RepoID, "commit", mergeCommitHash)
 		}
 	}
 	if s.codeIntelSvc != nil {
 		if err := s.codeIntelSvc.EnsureCommitIndexed(ctx, pr.RepoID, store, owner+"/"+repo, mergeCommitHash); err != nil {
-			return "", false, fmt.Errorf("index merge commit codeintel: %w", err)
+			slog.Warn("post-merge code-intel indexing failed", "error", err, "repo_id", pr.RepoID, "commit", mergeCommitHash)
 		}
 	}
 

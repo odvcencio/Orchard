@@ -142,6 +142,7 @@ func TestWebhookServiceAttachesVerifiablePQCSignature(t *testing.T) {
 	defer ts.Close()
 
 	webhookSvc := NewWebhookService(db)
+	webhookSvc.SetAllowPrivateOutbound(true)
 	if err := webhookSvc.InitPQCKey(filepath.Join(tmpDir, "webhook_pqc.pem")); err != nil {
 		t.Fatalf("InitPQCKey: %v", err)
 	}

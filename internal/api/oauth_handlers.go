@@ -212,12 +212,16 @@ func (p *oauthProviderConfig) resolveEndpoints(ctx context.Context, client *http
 		return "", "", "", fmt.Errorf("oidc discovery returned HTTP %d", resp.StatusCode)
 	}
 	var doc struct {
+		Issuer                string `json:"issuer"`
 		AuthorizationEndpoint string `json:"authorization_endpoint"`
 		TokenEndpoint         string `json:"token_endpoint"`
 		UserInfoEndpoint      string `json:"userinfo_endpoint"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&doc); err != nil {
 		return "", "", "", fmt.Errorf("parse oidc discovery: %w", err)
+	}
+	if doc.Issuer != "" && strings.TrimRight(doc.Issuer, "/") != strings.TrimRight(p.Issuer, "/") {
+		return "", "", "", fmt.Errorf("oidc discovery issuer mismatch: got %q want %q", doc.Issuer, p.Issuer)
 	}
 	if p.AuthURL == "" {
 		p.AuthURL = doc.AuthorizationEndpoint
@@ -447,17 +451,21 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 	}
 
 	ctx := r.Context()
+	identityProvider := providerID
+	if providerID == "oidc" && strings.TrimSpace(p.Issuer) != "" {
+		identityProvider = "oidc:" + strings.TrimRight(strings.TrimSpace(p.Issuer), "/")
+	}
 
 	// Explicit link mode from /settings
 	if stateObj.Mode == "link" && stateObj.UserID > 0 {
-		existing, err := s.db.GetOAuthIdentity(ctx, providerID, info.ProviderUserID)
+		existing, err := s.db.GetOAuthIdentity(ctx, identityProvider, info.ProviderUserID)
 		if err == nil && existing != nil && existing.UserID != stateObj.UserID {
 			http.Redirect(w, r, "/settings?oauth_error="+url.QueryEscape("That "+p.Name+" account is already linked to another user"), http.StatusFound)
 			return
 		}
 		if err := s.db.UpsertOAuthIdentity(ctx, &models.OAuthIdentity{
 			UserID:           stateObj.UserID,
-			Provider:         providerID,
+			Provider:         identityProvider,
 			ProviderUserID:   info.ProviderUserID,
 			ProviderUsername: info.Username,
 			Email:            info.Email,
@@ -471,19 +479,23 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 
 	// Sign-in / Auto-link / Auto-provision flow
 	var user *models.User
-	if ident, err := s.db.GetOAuthIdentity(ctx, providerID, info.ProviderUserID); err == nil && ident != nil {
+	if ident, err := s.db.GetOAuthIdentity(ctx, identityProvider, info.ProviderUserID); err == nil && ident != nil {
 		user, err = s.db.GetUserByID(ctx, ident.UserID)
 		if err != nil {
 			redirectErr("Linked account not found")
 			return
 		}
-		_ = s.db.UpsertOAuthIdentity(ctx, &models.OAuthIdentity{
+		if err := s.db.UpsertOAuthIdentity(ctx, &models.OAuthIdentity{
 			UserID:           user.ID,
-			Provider:         providerID,
+			Provider:         identityProvider,
 			ProviderUserID:   info.ProviderUserID,
 			ProviderUsername: info.Username,
 			Email:            info.Email,
-		})
+		}); err != nil {
+			slog.Error("oauth refresh identity failed", "provider", identityProvider, "error", err)
+			redirectErr("Failed to update linked account")
+			return
+		}
 	} else {
 		emailNorm := strings.TrimSpace(strings.ToLower(info.Email))
 		if emailNorm != "" && info.EmailVerified {
@@ -503,7 +515,7 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 				EmailVerified: info.EmailVerified,
 			}
 			if err := s.db.CreateUser(ctx, user); err != nil {
-				slog.Error("oauth create user failed", "provider", providerID, "error", err)
+				slog.Error("oauth create user failed", "provider", identityProvider, "error", err)
 				redirectErr("Failed to create account from " + p.Name)
 				return
 			}
@@ -514,12 +526,14 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 		}
 		if err := s.db.UpsertOAuthIdentity(ctx, &models.OAuthIdentity{
 			UserID:           user.ID,
-			Provider:         providerID,
+			Provider:         identityProvider,
 			ProviderUserID:   info.ProviderUserID,
 			ProviderUsername: info.Username,
 			Email:            emailNorm,
 		}); err != nil {
-			slog.Error("oauth link identity failed", "provider", providerID, "error", err)
+			slog.Error("oauth link identity failed", "provider", identityProvider, "error", err)
+			redirectErr("Failed to persist linked identity")
+			return
 		}
 	}
 

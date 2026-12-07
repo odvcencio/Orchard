@@ -2,6 +2,7 @@ package gotstore
 
 import (
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"path/filepath"
@@ -31,9 +32,66 @@ func NewRefs(dir string) *Refs {
 	return &Refs{dir: dir}
 }
 
+func (r *Refs) resolveRefPath(name string) (string, error) {
+	if name == "" || name == "." || strings.ContainsAny(name, "\\\x00") || !fs.ValidPath(name) {
+		return "", fmt.Errorf("invalid ref name %q", name)
+	}
+	if strings.HasSuffix(name, ".lock") {
+		return "", fmt.Errorf("invalid ref name %q: .lock suffix is reserved", name)
+	}
+	for _, seg := range strings.Split(name, "/") {
+		if seg == "" || seg == "." || seg == ".." || strings.HasSuffix(seg, ".lock") {
+			return "", fmt.Errorf("invalid ref name %q", name)
+		}
+	}
+	base, err := filepath.Abs(r.dir)
+	if err != nil {
+		return "", err
+	}
+	target, err := filepath.Abs(filepath.Join(base, filepath.FromSlash(name)))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("ref path %q escapes refs root", name)
+	}
+	return target, nil
+}
+
+func (r *Refs) resolvePrefixPath(prefix string) (string, error) {
+	base, err := filepath.Abs(r.dir)
+	if err != nil {
+		return "", err
+	}
+	trimmed := strings.TrimSuffix(prefix, "/")
+	if trimmed == "" {
+		if strings.HasPrefix(prefix, "/") {
+			return "", fmt.Errorf("invalid ref prefix %q", prefix)
+		}
+		return base, nil
+	}
+	if trimmed == "." || strings.ContainsAny(trimmed, "\\\x00") || !fs.ValidPath(trimmed) {
+		return "", fmt.Errorf("invalid ref prefix %q", prefix)
+	}
+	target, err := filepath.Abs(filepath.Join(base, filepath.FromSlash(trimmed)))
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(base, target)
+	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("ref prefix %q escapes refs root", prefix)
+	}
+	return target, nil
+}
+
 // Get returns the commit hash for a reference (e.g. "heads/main").
 func (r *Refs) Get(name string) (object.Hash, error) {
-	data, err := os.ReadFile(filepath.Join(r.dir, filepath.FromSlash(name)))
+	path, err := r.resolveRefPath(name)
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(path)
 	if err != nil {
 		return "", fmt.Errorf("ref %s: %w", name, err)
 	}
@@ -49,7 +107,10 @@ func (r *Refs) Set(name string, h object.Hash) error {
 // If expectedOld is non-nil and doesn't match the current value, returns RefCASMismatchError.
 // If newHash is nil or empty, the ref is deleted.
 func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Hash) error {
-	path := filepath.Join(r.dir, filepath.FromSlash(name))
+	path, err := r.resolveRefPath(name)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
 		return err
 	}
@@ -90,15 +151,17 @@ func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Has
 		}
 	}
 	if newHash == nil || *newHash == "" {
+		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+			f.Close()
+			os.Remove(lockPath)
+			return fmt.Errorf("delete ref %s: %w", name, err)
+		}
 		if err := f.Close(); err != nil {
 			os.Remove(lockPath)
 			return fmt.Errorf("close ref lock %s: %w", lockPath, err)
 		}
 		if err := os.Remove(lockPath); err != nil && !os.IsNotExist(err) {
 			return fmt.Errorf("remove ref lock %s: %w", lockPath, err)
-		}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
-			return fmt.Errorf("delete ref %s: %w", name, err)
 		}
 		return nil
 	}
@@ -125,16 +188,23 @@ func (r *Refs) Delete(name string) error {
 
 // List returns all references under a prefix (e.g. "heads/" for branches).
 func (r *Refs) List(prefix string) (map[string]object.Hash, error) {
-	dir := filepath.Join(r.dir, filepath.FromSlash(prefix))
+	dir, err := r.resolvePrefixPath(prefix)
+	if err != nil {
+		return nil, err
+	}
+	base, err := filepath.Abs(r.dir)
+	if err != nil {
+		return nil, err
+	}
 	refs := make(map[string]object.Hash)
-	err := filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(dir, func(path string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if d.IsDir() {
+		if d.IsDir() || strings.HasSuffix(d.Name(), ".lock") {
 			return nil
 		}
-		rel, err := filepath.Rel(r.dir, path)
+		rel, err := filepath.Rel(base, path)
 		if err != nil {
 			return err
 		}

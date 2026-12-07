@@ -266,8 +266,23 @@ func (p *PostgresDB) Migrate(ctx context.Context) error {
 				return p.migratePushMirrorsSchema(ctx, tx)
 			},
 		},
+		{
+			Version: 23,
+			Name:    "hash_mapping_allow_multi_git_per_got",
+			Apply: func(ctx context.Context, tx *sql.Tx) error {
+				return p.migrateHashMappingAllowMultiGitPerGot(ctx, tx)
+			},
+		},
 	},
 	)
+}
+
+func (p *PostgresDB) migrateHashMappingAllowMultiGitPerGot(ctx context.Context, execer sqlExecContexter) error {
+	_, err := execer.ExecContext(ctx, `
+ALTER TABLE hash_mapping DROP CONSTRAINT IF EXISTS hash_mapping_repo_id_got_hash_key;
+CREATE INDEX IF NOT EXISTS idx_hash_mapping_got ON hash_mapping(repo_id, got_hash);
+`)
+	return err
 }
 
 func (p *PostgresDB) migrateLegacySchema(ctx context.Context, execer sqlExecContexter) error {
@@ -1345,8 +1360,7 @@ CREATE TABLE IF NOT EXISTS hash_mapping (
 	git_hash TEXT NOT NULL,
 	got_hash TEXT NOT NULL,
 	object_type TEXT NOT NULL,
-	PRIMARY KEY (repo_id, git_hash),
-	UNIQUE (repo_id, got_hash)
+	PRIMARY KEY (repo_id, git_hash)
 );
 
 CREATE TABLE IF NOT EXISTS commit_metadata (

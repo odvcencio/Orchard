@@ -110,15 +110,26 @@ func (c *Config) SSHAddr() string {
 	return fmt.Sprintf("%s:%d", c.Server.SSHHost, c.Server.SSHPort)
 }
 
+var forbiddenJWTSecrets = map[string]struct{}{
+	"change-me-in-production":             {},
+	"dev-jwt-secret-change-this":          {},
+	"replace-with-a-strong-random-secret": {},
+	"replace-with-random-secret":          {},
+}
+
 func (c *Config) ValidateServe() error {
 	if c == nil {
 		return fmt.Errorf("config is required")
 	}
-	if c.Auth.JWTSecret == "" || c.Auth.JWTSecret == "change-me-in-production" {
-		return fmt.Errorf("ORCHARD_JWT_SECRET must be set to a non-default value (example: ORCHARD_JWT_SECRET=dev-jwt-secret-change-this)")
+	trimmedSecret := strings.TrimSpace(c.Auth.JWTSecret)
+	if trimmedSecret == "" {
+		return fmt.Errorf("ORCHARD_JWT_SECRET must be set to a strong random value (generate with: openssl rand -hex 32)")
 	}
-	if len(c.Auth.JWTSecret) < 16 {
-		return fmt.Errorf("ORCHARD_JWT_SECRET must be at least 16 characters (current length: %d)", len(c.Auth.JWTSecret))
+	if _, forbidden := forbiddenJWTSecrets[strings.ToLower(trimmedSecret)]; forbidden {
+		return fmt.Errorf("ORCHARD_JWT_SECRET must be set to a non-default value (generate with: openssl rand -hex 32)")
+	}
+	if len(trimmedSecret) < 16 {
+		return fmt.Errorf("ORCHARD_JWT_SECRET must be at least 16 characters (current length: %d)", len(trimmedSecret))
 	}
 	if c.Storage.Path == "" {
 		return fmt.Errorf("storage.path must be configured")

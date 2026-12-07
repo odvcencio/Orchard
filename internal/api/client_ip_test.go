@@ -11,10 +11,11 @@ func TestClientIPResolverTrustsLoopbackByDefault(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 	req.RemoteAddr = "127.0.0.1:4000"
+	// Spoofed leftmost IP followed by the real client IP appended by the trusted proxy.
 	req.Header.Set("X-Forwarded-For", "203.0.113.7, 198.51.100.4")
 
-	if got := resolver.clientIPFromRequest(req); got != "203.0.113.7" {
-		t.Fatalf("clientIPFromRequest() = %q, want %q", got, "203.0.113.7")
+	if got := resolver.clientIPFromRequest(req); got != "198.51.100.4" {
+		t.Fatalf("clientIPFromRequest() = %q, want rightmost untrusted IP %q", got, "198.51.100.4")
 	}
 }
 

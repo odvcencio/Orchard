@@ -57,7 +57,7 @@ func (s *SQLiteDB) GetGotHash(ctx context.Context, repoID int64, gitHash string)
 func (s *SQLiteDB) GetGitHash(ctx context.Context, repoID int64, gotHash string) (string, error) {
 	var h string
 	err := s.db.QueryRowContext(ctx,
-		`SELECT git_hash FROM hash_mapping WHERE repo_id = ? AND got_hash = ?`, repoID, gotHash).Scan(&h)
+		`SELECT git_hash FROM hash_mapping WHERE repo_id = ? AND got_hash = ? LIMIT 1`, repoID, gotHash).Scan(&h)
 	return h, err
 }
 
@@ -225,24 +225,46 @@ func (s *SQLiteDB) EnqueueIndexingJob(ctx context.Context, job *models.IndexingJ
 	return nil
 }
 
+const sqliteIndexingJobLeaseTimeout = 10 * time.Minute
+
 func (s *SQLiteDB) ClaimIndexingJob(ctx context.Context) (*models.IndexingJob, error) {
+	now := time.Now().UTC()
+	nowTS := sqliteTimestamp(now)
+	staleTS := sqliteTimestamp(now.Add(-sqliteIndexingJobLeaseTimeout))
+
+	// Fail any abandoned in-progress jobs that already exhausted max_attempts.
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE indexing_jobs
+		 SET status = ?,
+			 last_error = 'worker lease expired after max attempts',
+			 completed_at = ?,
+			 updated_at = ?
+		 WHERE status = ?
+		   AND started_at IS NOT NULL
+		   AND started_at <= ?
+		   AND attempt_count >= max_attempts`,
+		models.IndexJobFailed, nowTS, nowTS, models.IndexJobInProgress, staleTS,
+	)
+
 	row := s.db.QueryRowContext(ctx,
 		`UPDATE indexing_jobs
 		 SET status = ?,
 			 attempt_count = attempt_count + 1,
-			 started_at = CURRENT_TIMESTAMP,
+			 started_at = ?,
 			 completed_at = NULL,
-			 updated_at = CURRENT_TIMESTAMP
+			 updated_at = ?
 		 WHERE id = (
 			 SELECT id
 			 FROM indexing_jobs
-			 WHERE status = ?
-			   AND datetime(next_attempt_at) <= CURRENT_TIMESTAMP
+			 WHERE (status = ? AND next_attempt_at <= ?)
+			    OR (status = ? AND started_at IS NOT NULL AND started_at <= ? AND attempt_count < max_attempts)
 			 ORDER BY next_attempt_at ASC, id ASC
 			 LIMIT 1
 		 )
 		 RETURNING id, repo_id, commit_hash, job_type, status, attempt_count, max_attempts, last_error, next_attempt_at, created_at, updated_at, started_at, completed_at`,
-		models.IndexJobInProgress, models.IndexJobQueued,
+		models.IndexJobInProgress, nowTS, nowTS,
+		models.IndexJobQueued, nowTS,
+		models.IndexJobInProgress, staleTS,
 	)
 	job, err := scanSQLiteIndexingJob(row)
 	if err != nil {

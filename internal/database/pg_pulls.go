@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -133,11 +134,17 @@ func (p *PostgresDB) ListPullRequestsPage(ctx context.Context, repoID int64, sta
 
 func (p *PostgresDB) UpdatePullRequest(ctx context.Context, pr *models.PullRequest) error {
 	tenantID := tenantIDForContext(ctx)
-	_, err := p.db.ExecContext(ctx,
+	res, err := p.db.ExecContext(ctx,
 		`UPDATE pull_requests SET title=$1, body=$2, state=$3, is_draft=$4, source_commit=$5, target_commit=$6, merge_commit=$7, merge_method=$8, merged_at=$9
-		 WHERE id = $10 AND tenant_id = $11`,
+		 WHERE id = $10 AND tenant_id = $11 AND state != 'merged'`,
 		pr.Title, pr.Body, pr.State, pr.IsDraft, pr.SourceCommit, pr.TargetCommit, pr.MergeCommit, pr.MergeMethod, pr.MergedAt, pr.ID, tenantID)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // --- PR Comments ---

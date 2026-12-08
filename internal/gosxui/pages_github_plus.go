@@ -173,37 +173,43 @@ func (u *UI) pageSearch(ctx *server.Context) gosx.Node {
 			}(repo)
 		}
 
-		// Semantic + hybrid search across public repos.
-		for _, repo := range searchRepos {
-			wg.Add(1)
-			go func(rp models.Repository) {
-				defer wg.Done()
-				select {
-				case sem <- struct{}{}:
-					defer func() { <-sem }()
-				case <-searchCtx.Done():
-					return
-				}
-				ref := nonEmpty(rp.DefaultBranch, "main")
-				hits, err := u.deps.CodeIntelSvc.SemanticSearch(searchCtx, rp.OwnerName, rp.Name, ref, q, service.SemanticSearchOptions{Top: 4})
-				if err != nil || len(hits) == 0 {
-					return
-				}
-				for _, h := range hits {
-					addHit(codeHit{
-						Owner:     rp.OwnerName,
-						Repo:      rp.Name,
-						Ref:       ref,
-						File:      h.File,
-						Language:  h.Language,
-						Kind:      h.Kind,
-						Name:      h.Name,
-						Signature: h.Signature,
-						StartLine: h.StartLine,
-						Score:     h.Score,
-					})
-				}
-			}(repo)
+		// Semantic + hybrid search across public repos (respecting hosted quota policy).
+		allowSemantic := true
+		if u.deps.AllowSemanticSearch != nil {
+			allowSemantic = u.deps.AllowSemanticSearch(ctx.Request)
+		}
+		if allowSemantic {
+			for _, repo := range searchRepos {
+				wg.Add(1)
+				go func(rp models.Repository) {
+					defer wg.Done()
+					select {
+					case sem <- struct{}{}:
+						defer func() { <-sem }()
+					case <-searchCtx.Done():
+						return
+					}
+					ref := nonEmpty(rp.DefaultBranch, "main")
+					hits, err := u.deps.CodeIntelSvc.SemanticSearch(searchCtx, rp.OwnerName, rp.Name, ref, q, service.SemanticSearchOptions{Top: 4})
+					if err != nil || len(hits) == 0 {
+						return
+					}
+					for _, h := range hits {
+						addHit(codeHit{
+							Owner:     rp.OwnerName,
+							Repo:      rp.Name,
+							Ref:       ref,
+							File:      h.File,
+							Language:  h.Language,
+							Kind:      h.Kind,
+							Name:      h.Name,
+							Signature: h.Signature,
+							StartLine: h.StartLine,
+							Score:     h.Score,
+						})
+					}
+				}(repo)
+			}
 		}
 		wg.Wait()
 		sort.Slice(matchedCode, func(i, j int) bool {

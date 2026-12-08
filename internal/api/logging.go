@@ -164,6 +164,12 @@ func (s *statusRecorder) Flush() {
 	}
 }
 
+// Unwrap exposes the underlying ResponseWriter so http.ResponseController
+// (including route read/write deadlines) works through request logging.
+func (s *statusRecorder) Unwrap() http.ResponseWriter {
+	return s.ResponseWriter
+}
+
 func generateRequestID() string {
 	var b [8]byte
 	if _, err := rand.Read(b[:]); err != nil {
@@ -347,8 +353,15 @@ func (r clientIPResolver) auditIP(req *http.Request) string {
 
 func apiRouteBodyLimit(path string) int64 {
 	// Release asset uploads allow up to 512 MiB (enforced again by release_handlers.go).
-	if strings.Contains(path, "/releases/") && strings.HasSuffix(path, "/assets") {
+	if strings.HasSuffix(path, "/release-assets") || (strings.Contains(path, "/releases/") && strings.HasSuffix(path, "/assets")) {
 		return 512 << 20
+	}
+	// Runner artifact & log uploads have dedicated handler limits in runner_handlers.go.
+	if strings.Contains(path, "/actions/runs/") && strings.HasSuffix(path, "/artifacts") {
+		return 64 << 20
+	}
+	if strings.Contains(path, "/actions/runs/") && strings.HasSuffix(path, "/log") {
+		return 16 << 20
 	}
 	// Web commits allow up to 50 MiB (enforced again by edit_handlers.go).
 	if strings.HasSuffix(path, "/commits") {
@@ -445,15 +458,20 @@ func (s *Server) securityHeadersMiddleware(next http.Handler) http.Handler {
 		rc := http.NewResponseController(w)
 		now := time.Now()
 		switch {
-		case strings.HasPrefix(r.URL.Path, "/git/"), strings.HasPrefix(r.URL.Path, "/graft/"):
+		case strings.HasPrefix(r.URL.Path, "/git/"),
+			strings.HasPrefix(r.URL.Path, "/graft/"),
+			strings.HasSuffix(r.URL.Path, "/release-assets"),
+			(strings.Contains(r.URL.Path, "/actions/runs/") && (strings.HasSuffix(r.URL.Path, "/artifacts") || strings.HasSuffix(r.URL.Path, "/log"))):
 			_ = rc.SetReadDeadline(now.Add(15 * time.Minute))
 			_ = rc.SetWriteDeadline(now.Add(15 * time.Minute))
 		case strings.HasSuffix(r.URL.Path, "/events"):
-			_ = rc.SetReadDeadline(now.Add(30 * time.Second))
+			// Long-lived SSE streams must not set a short read/write deadline or
+			// net/http's background close detector will cancel the stream context.
+			_ = rc.SetReadDeadline(time.Time{})
 			_ = rc.SetWriteDeadline(time.Time{})
 		default:
-			_ = rc.SetReadDeadline(now.Add(30 * time.Second))
-			_ = rc.SetWriteDeadline(now.Add(60 * time.Second))
+			_ = rc.SetReadDeadline(now.Add(2 * time.Minute))
+			_ = rc.SetWriteDeadline(now.Add(2 * time.Minute))
 		}
 
 		w.Header().Set("X-Content-Type-Options", "nosniff")

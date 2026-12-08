@@ -65,11 +65,19 @@ func (s *Server) handleRepoEvents(w http.ResponseWriter, r *http.Request) {
 				if claims == nil || claims.UserID <= 0 || !claims.CanAccessRepo(currentRepo.ID) {
 					return
 				}
-				if claims.SessionID != "" {
-					sess, err := s.db.GetUserSession(r.Context(), claims.SessionID)
-					if err != nil || sess == nil || sess.RevokedAt != nil || sess.ExpiresAt.Before(time.Now().UTC()) {
+				if claims.IsAgent() {
+					if claims.AgentTokenHash == "" {
 						return
 					}
+					tok, err := s.db.GetAgentTokenByHash(r.Context(), claims.AgentTokenHash)
+					if err != nil || tok == nil || tok.RevokedAt != nil || (tok.ExpiresAt != nil && time.Now().UTC().After(*tok.ExpiresAt)) {
+						return
+					}
+					if tok.RepoID != nil && *tok.RepoID != currentRepo.ID {
+						return
+					}
+				} else if status, _ := s.validateUserSessionClaims(r.Context(), claims); status != http.StatusOK {
+					return
 				}
 				allowed, err := s.userHasRepoPermission(r.Context(), currentRepo, claims.UserID, repoActionRead)
 				if err != nil || !allowed {

@@ -242,6 +242,44 @@ func (s *Server) checkProFeatureAccessWithBudget(w http.ResponseWriter, r *http.
 	return 0, false
 }
 
+// allowHostedSemanticSearch enforces the same hosted daily semantic-search quota
+// for GoSX UI searches as the REST API endpoint.
+func (s *Server) allowHostedSemanticSearch(r *http.Request) bool {
+	cfg := config.BillingFromEnv()
+	if !cfg.EnforceProEntitlements {
+		return true
+	}
+	claims := auth.GetClaims(r.Context())
+	now := time.Now().UTC()
+	limit := freeProDailyLimit(cfg, models.EntitlementFeatureSemanticSearch)
+	if claims == nil || claims.UserID <= 0 {
+		if limit <= 0 {
+			return false
+		}
+		_, allowed := proUsage.take(now, s.usageKey(0, models.EntitlementFeatureSemanticSearch), limit)
+		return allowed
+	}
+	user, err := s.db.GetUserByID(r.Context(), claims.UserID)
+	if err != nil {
+		return false
+	}
+	if user.IsAdmin {
+		return true
+	}
+	entitlements, err := s.db.GetUserEntitlements(r.Context(), claims.UserID)
+	if err != nil {
+		return false
+	}
+	if activeProAccess(entitlements, now).unlimited(cfg, models.EntitlementFeatureSemanticSearch) {
+		return true
+	}
+	if limit <= 0 {
+		return false
+	}
+	_, allowed := proUsage.take(now, s.usageKey(claims.UserID, models.EntitlementFeatureSemanticSearch), limit)
+	return allowed
+}
+
 type billingPlan struct {
 	ID             string          `json:"id"`
 	Name           string          `json:"name"`

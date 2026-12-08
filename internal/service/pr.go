@@ -603,8 +603,8 @@ func (s *PRService) buildThreeWayMergeTree(
 	tgtMap := indexFiles(tgtFiles)
 	paths := collectAllPaths(baseMap, srcMap, tgtMap)
 
-	// Build merged tree entries.
-	mergedEntries := make(map[string]object.Hash, len(paths))
+	// Build merged tree entries (preserving modes and detecting file/dir collisions).
+	mergedEntries := make(map[string]FileEntry, len(paths))
 	conflictedPaths := make([]string, 0, 4)
 	decisions := make([]mergePathDecision, len(paths))
 	if err := runPathWorkers(ctx, paths, func(i int, path string) error {
@@ -627,7 +627,11 @@ func (s *PRService) buildThreeWayMergeTree(
 			continue
 		}
 		if decision.directBlobHash != "" {
-			mergedEntries[decision.path] = decision.directBlobHash
+			mergedEntries[decision.path] = FileEntry{
+				Path:     decision.path,
+				BlobHash: string(decision.directBlobHash),
+				Mode:     decision.mode,
+			}
 			continue
 		}
 		if !decision.writeMergedBlob {
@@ -637,7 +641,15 @@ func (s *PRService) buildThreeWayMergeTree(
 		if err != nil {
 			return "", fmt.Errorf("write merged blob: %w", err)
 		}
-		mergedEntries[decision.path] = blobHash
+		mergedEntries[decision.path] = FileEntry{
+			Path:     decision.path,
+			BlobHash: string(blobHash),
+			Mode:     decision.mode,
+		}
+	}
+	// Detect file/directory collisions (e.g. file "docs" + file "docs/guide.md").
+	if collisions := detectFileDirCollisions(mergedEntries); len(collisions) > 0 {
+		conflictedPaths = append(conflictedPaths, collisions...)
 	}
 	if len(conflictedPaths) > 0 {
 		sort.Strings(conflictedPaths)
@@ -646,7 +658,7 @@ func (s *PRService) buildThreeWayMergeTree(
 	}
 
 	// Build tree from merged entries.
-	mergeTreeHash, err := buildTreeFromFiles(store.Objects, mergedEntries)
+	mergeTreeHash, err := buildTreeFromFileEntries(store.Objects, mergedEntries)
 	if err != nil {
 		return "", fmt.Errorf("build merge tree: %w", err)
 	}
@@ -935,17 +947,35 @@ func computeMergePreviewPath(store *object.Store, path string, baseEntry, srcEnt
 	}
 
 	info := FileMergeInfo{Path: path}
-	// Determine file status.
+	// Align preview status with computeMergePathDecision so target-only additions
+	// are not mislabeled "deleted" and modify/delete conflicts surface accurately.
 	if srcEntry.BlobHash == "" && tgtEntry.BlobHash == "" {
 		return mergePreviewPathResult{}, nil // deleted in both
 	}
-	if baseEntry.BlobHash == "" && srcEntry.BlobHash != "" {
-		info.Status = "added"
-		return mergePreviewPathResult{include: true, info: info}, nil
-	}
 	if srcEntry.BlobHash == "" {
-		info.Status = "deleted"
-		return mergePreviewPathResult{include: true, info: info}, nil
+		if baseEntry.BlobHash == "" {
+			// Added only in target — preserved unchanged in the merge result.
+			return mergePreviewPathResult{}, nil
+		}
+		if tgtEntry.BlobHash == baseEntry.BlobHash {
+			info.Status = "deleted"
+			return mergePreviewPathResult{include: true, info: info}, nil
+		}
+		info.Status = "conflict"
+		info.ConflictCount = 1
+		return mergePreviewPathResult{include: true, info: info, stats: merge.MergeStats{Conflicts: 1}}, nil
+	}
+	if tgtEntry.BlobHash == "" {
+		if baseEntry.BlobHash == "" {
+			info.Status = "added"
+			return mergePreviewPathResult{include: true, info: info}, nil
+		}
+		if srcEntry.BlobHash == baseEntry.BlobHash {
+			return mergePreviewPathResult{}, nil
+		}
+		info.Status = "conflict"
+		info.ConflictCount = 1
+		return mergePreviewPathResult{include: true, info: info, stats: merge.MergeStats{Conflicts: 1}}, nil
 	}
 
 	// Three-way merge.
@@ -978,8 +1008,26 @@ type mergePathDecision struct {
 	path            string
 	conflict        bool
 	directBlobHash  object.Hash
+	mode            string
 	mergedData      []byte
 	writeMergedBlob bool
+}
+
+func resolveMergedMode(baseMode, srcMode, tgtMode string) string {
+	norm := func(m string) string {
+		if m == "" {
+			return object.TreeModeFile
+		}
+		return m
+	}
+	b, s, t := norm(baseMode), norm(srcMode), norm(tgtMode)
+	if s == t {
+		return s
+	}
+	if s == b {
+		return t
+	}
+	return s
 }
 
 func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEntry, tgtEntry FileEntry) (mergePathDecision, error) {
@@ -993,10 +1041,11 @@ func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEn
 				include:        true,
 				path:           path,
 				directBlobHash: object.Hash(tgtEntry.BlobHash),
+				mode:           tgtEntry.Mode,
 			}, nil
 		}
 		// Present in base and deleted in source.
-		if tgtEntry.BlobHash == "" || tgtEntry.BlobHash == baseEntry.BlobHash {
+		if tgtEntry.BlobHash == "" || (tgtEntry.BlobHash == baseEntry.BlobHash && tgtEntry.Mode == baseEntry.Mode) {
 			return mergePathDecision{}, nil
 		}
 		// Target modified a file that source deleted -> conflict.
@@ -1012,9 +1061,10 @@ func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEn
 			include:        true,
 			path:           path,
 			directBlobHash: object.Hash(srcEntry.BlobHash),
+			mode:           srcEntry.Mode,
 		}, nil
 	}
-	if baseEntry.BlobHash == srcEntry.BlobHash {
+	if baseEntry.BlobHash == srcEntry.BlobHash && baseEntry.Mode == srcEntry.Mode {
 		// Source unchanged, use target.
 		if tgtEntry.BlobHash == "" {
 			return mergePathDecision{}, nil
@@ -1023,6 +1073,7 @@ func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEn
 			include:        true,
 			path:           path,
 			directBlobHash: object.Hash(tgtEntry.BlobHash),
+			mode:           tgtEntry.Mode,
 		}, nil
 	}
 	if tgtEntry.BlobHash == "" && baseEntry.BlobHash != "" {
@@ -1033,12 +1084,13 @@ func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEn
 			conflict: true,
 		}, nil
 	}
-	if baseEntry.BlobHash == tgtEntry.BlobHash {
+	if baseEntry.BlobHash == tgtEntry.BlobHash && baseEntry.Mode == tgtEntry.Mode {
 		// Target unchanged, use source.
 		return mergePathDecision{
 			include:        true,
 			path:           path,
 			directBlobHash: object.Hash(srcEntry.BlobHash),
+			mode:           srcEntry.Mode,
 		}, nil
 	}
 
@@ -1076,6 +1128,7 @@ func computeMergePathDecision(store *object.Store, path string, baseEntry, srcEn
 	return mergePathDecision{
 		include:         true,
 		path:            path,
+		mode:            resolveMergedMode(baseEntry.Mode, srcEntry.Mode, tgtEntry.Mode),
 		mergedData:      result.Merged,
 		writeMergedBlob: true,
 	}, nil
@@ -1380,9 +1433,104 @@ func indexFiles(files []FileEntry) map[string]FileEntry {
 	return m
 }
 
+// detectFileDirCollisions finds paths where one entry is a file at the exact
+// directory prefix of another entry (e.g. "docs" and "docs/guide.md").
+func detectFileDirCollisions(files map[string]FileEntry) []string {
+	collided := make(map[string]struct{})
+	for p := range files {
+		for i := 0; i < len(p); i++ {
+			if p[i] == '/' {
+				prefix := p[:i]
+				if _, exists := files[prefix]; exists {
+					collided[prefix] = struct{}{}
+					collided[p] = struct{}{}
+				}
+			}
+		}
+	}
+	if len(collided) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(collided))
+	for p := range collided {
+		out = append(out, p)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// buildTreeFromFileEntries builds a hierarchical tree preserving file modes
+// and rejecting duplicate file/directory entry names.
+func buildTreeFromFileEntries(store *object.Store, files map[string]FileEntry) (object.Hash, error) {
+	return buildTreeDirEntries(store, files, "")
+}
+
+func buildTreeDirEntries(store *object.Store, files map[string]FileEntry, prefix string) (object.Hash, error) {
+	fileEntries := map[string]FileEntry{}
+	subdirs := map[string]bool{}
+
+	for p, entry := range files {
+		var rel string
+		if prefix == "" {
+			rel = p
+		} else {
+			if len(p) <= len(prefix)+1 || p[:len(prefix)+1] != prefix+"/" {
+				continue
+			}
+			rel = p[len(prefix)+1:]
+		}
+		slash := strings.IndexByte(rel, '/')
+		if slash < 0 {
+			fileEntries[rel] = entry
+		} else {
+			subdirs[rel[:slash]] = true
+		}
+	}
+
+	var entries []object.TreeEntry
+	for name, entry := range fileEntries {
+		if subdirs[name] {
+			return "", fmt.Errorf("file/directory collision at %q", name)
+		}
+		mode := entry.Mode
+		if mode == "" {
+			mode = object.TreeModeFile
+		}
+		entries = append(entries, object.TreeEntry{
+			Name:     name,
+			IsDir:    false,
+			Mode:     mode,
+			BlobHash: object.Hash(entry.BlobHash),
+		})
+	}
+	for name := range subdirs {
+		childPrefix := name
+		if prefix != "" {
+			childPrefix = prefix + "/" + name
+		}
+		subHash, err := buildTreeDirEntries(store, files, childPrefix)
+		if err != nil {
+			return "", err
+		}
+		entries = append(entries, object.TreeEntry{
+			Name:        name,
+			IsDir:       true,
+			Mode:        object.TreeModeDir,
+			SubtreeHash: subHash,
+		})
+	}
+
+	sort.Slice(entries, func(i, j int) bool { return entries[i].Name < entries[j].Name })
+	return store.WriteTree(&object.TreeObj{Entries: entries})
+}
+
 // buildTreeFromFiles builds a hierarchical tree from flat file paths → blob hashes.
 func buildTreeFromFiles(store *object.Store, files map[string]object.Hash) (object.Hash, error) {
-	return buildTreeDir(store, files, "")
+	converted := make(map[string]FileEntry, len(files))
+	for p, h := range files {
+		converted[p] = FileEntry{Path: p, BlobHash: string(h), Mode: object.TreeModeFile}
+	}
+	return buildTreeFromFileEntries(store, converted)
 }
 
 func buildTreeDir(store *object.Store, files map[string]object.Hash, prefix string) (object.Hash, error) {

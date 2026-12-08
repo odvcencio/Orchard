@@ -372,6 +372,10 @@ func (s *Server) handleUpdatePR(w http.ResponseWriter, r *http.Request) {
 		pr.IsDraft = *req.Draft
 	}
 	if err := s.db.UpdatePullRequest(r.Context(), pr); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			jsonError(w, "cannot update a merged pull request", http.StatusConflict)
+			return
+		}
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
 	}
@@ -557,12 +561,24 @@ func (s *Server) handleCreatePRReview(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	commitHash := strings.TrimSpace(req.CommitHash)
+	if commitHash == "" {
+		if store, openErr := s.repoSvc.OpenStore(r.Context(), repo.OwnerName, repo.Name); openErr == nil {
+			if h, refErr := store.Refs.Get("heads/" + pr.SourceBranch); refErr == nil && strings.TrimSpace(string(h)) != "" {
+				commitHash = string(h)
+			}
+		}
+		if commitHash == "" {
+			commitHash = strings.TrimSpace(pr.SourceCommit)
+		}
+	}
+
 	review := &models.PRReview{
 		PRID:       pr.ID,
 		AuthorID:   claims.UserID,
 		State:      req.State,
 		Body:       req.Body,
-		CommitHash: req.CommitHash,
+		CommitHash: commitHash,
 	}
 	if err := s.prSvc.CreateReview(r.Context(), review); err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)

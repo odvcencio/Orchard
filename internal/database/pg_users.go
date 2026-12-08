@@ -14,9 +14,20 @@ import (
 
 func (p *PostgresDB) CreateUser(ctx context.Context, u *models.User) error {
 	tenantID := tenantIDForContext(ctx)
+	var verifiedAt *time.Time
+	if u.EmailVerified {
+		if u.EmailVerifiedAt != nil {
+			verifiedAt = u.EmailVerifiedAt
+		} else {
+			now := time.Now().UTC()
+			verifiedAt = &now
+			u.EmailVerifiedAt = verifiedAt
+		}
+	}
 	return p.db.QueryRowContext(ctx,
-		`INSERT INTO users (username, email, password_hash, is_admin, tenant_id) VALUES ($1, $2, $3, $4, $5) RETURNING id, created_at`,
-		u.Username, u.Email, u.PasswordHash, u.IsAdmin, tenantID).Scan(&u.ID, &u.CreatedAt)
+		`INSERT INTO users (username, email, password_hash, is_admin, email_verified, email_verified_at, tenant_id)
+		 VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, created_at`,
+		u.Username, u.Email, u.PasswordHash, u.IsAdmin, u.EmailVerified, verifiedAt, tenantID).Scan(&u.ID, &u.CreatedAt)
 }
 
 func (p *PostgresDB) GetUserByID(ctx context.Context, id int64) (*models.User, error) {
@@ -131,7 +142,18 @@ func (p *PostgresDB) UpdateUserPassword(ctx context.Context, userID int64, passw
 
 func (p *PostgresDB) UpdateUserProfile(ctx context.Context, userID int64, username, email string) error {
 	tenantID := tenantIDForContext(ctx)
-	_, err := p.db.ExecContext(ctx,
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var oldEmail string
+	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = $1 AND tenant_id = $2 FOR UPDATE`, userID, tenantID).Scan(&oldEmail); err != nil {
+		return err
+	}
+	emailChanged := !strings.EqualFold(strings.TrimSpace(oldEmail), strings.TrimSpace(email))
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE users
 		 SET username = $1,
 		     email = $2,
@@ -139,8 +161,35 @@ func (p *PostgresDB) UpdateUserProfile(ctx context.Context, userID int64, userna
 		     email_verified_at = CASE WHEN LOWER(email) = LOWER($2) THEN email_verified_at ELSE NULL END
 		 WHERE id = $3 AND tenant_id = $4`,
 		username, email, userID, tenantID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if emailChanged {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE magic_link_tokens SET used_at = NOW() WHERE user_id = $1 AND used_at IS NULL`,
+			userID,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// WithUserEntitlementLock serializes per-user entitlement mutations across
+// replicas using a transaction-scoped PostgreSQL advisory lock.
+func (p *PostgresDB) WithUserEntitlementLock(ctx context.Context, userID int64, fn func(context.Context) error) error {
+	tx, err := p.beginTx(ctx)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(70421, $1)`, userID); err != nil {
+		return err
+	}
+	if err := fn(ctx); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (p *PostgresDB) UpsertUserEntitlement(ctx context.Context, entitlement *models.UserEntitlement) error {

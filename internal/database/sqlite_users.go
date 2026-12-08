@@ -13,9 +13,19 @@ import (
 // --- Users ---
 
 func (s *SQLiteDB) CreateUser(ctx context.Context, u *models.User) error {
+	var verifiedAt *time.Time
+	if u.EmailVerified {
+		if u.EmailVerifiedAt != nil {
+			verifiedAt = u.EmailVerifiedAt
+		} else {
+			now := time.Now().UTC()
+			verifiedAt = &now
+			u.EmailVerifiedAt = verifiedAt
+		}
+	}
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO users (username, email, password_hash, is_admin) VALUES (?, ?, ?, ?)`,
-		u.Username, u.Email, u.PasswordHash, u.IsAdmin)
+		`INSERT INTO users (username, email, password_hash, is_admin, email_verified, email_verified_at) VALUES (?, ?, ?, ?, ?, ?)`,
+		u.Username, u.Email, u.PasswordHash, u.IsAdmin, u.EmailVerified, verifiedAt)
 	if err != nil {
 		return err
 	}
@@ -69,9 +79,9 @@ func (s *SQLiteDB) HasVerifiedEmail(ctx context.Context, userID int64) (bool, er
 	var exists int
 	err := s.db.QueryRowContext(ctx,
 		`SELECT 1
-		 FROM magic_link_tokens
-		 WHERE user_id = ?
-		   AND used_at IS NOT NULL
+		 FROM users
+		 WHERE id = ?
+		   AND (email_verified = TRUE OR email_verified_at IS NOT NULL)
 		 LIMIT 1`,
 		userID,
 	).Scan(&exists)
@@ -123,7 +133,18 @@ func (s *SQLiteDB) UpdateUserPassword(ctx context.Context, userID int64, passwor
 }
 
 func (s *SQLiteDB) UpdateUserProfile(ctx context.Context, userID int64, username, email string) error {
-	_, err := s.db.ExecContext(ctx,
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var oldEmail string
+	if err := tx.QueryRowContext(ctx, `SELECT email FROM users WHERE id = ?`, userID).Scan(&oldEmail); err != nil {
+		return err
+	}
+	emailChanged := !strings.EqualFold(strings.TrimSpace(oldEmail), strings.TrimSpace(email))
+	if _, err := tx.ExecContext(ctx,
 		`UPDATE users
 		 SET username = ?,
 		     email = ?,
@@ -131,8 +152,18 @@ func (s *SQLiteDB) UpdateUserProfile(ctx context.Context, userID int64, username
 		     email_verified_at = CASE WHEN LOWER(email) = LOWER(?) THEN email_verified_at ELSE NULL END
 		 WHERE id = ?`,
 		username, email, email, email, userID,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	if emailChanged {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE magic_link_tokens SET used_at = CURRENT_TIMESTAMP WHERE user_id = ? AND used_at IS NULL`,
+			userID,
+		); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *SQLiteDB) UpsertUserEntitlement(ctx context.Context, entitlement *models.UserEntitlement) error {

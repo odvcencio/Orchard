@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
 	"strings"
 	"time"
@@ -146,11 +147,17 @@ func (s *SQLiteDB) ListPullRequestsPage(ctx context.Context, repoID int64, state
 }
 
 func (s *SQLiteDB) UpdatePullRequest(ctx context.Context, pr *models.PullRequest) error {
-	_, err := s.db.ExecContext(ctx,
+	res, err := s.db.ExecContext(ctx,
 		`UPDATE pull_requests SET title=?, body=?, state=?, is_draft=?, source_commit=?, target_commit=?, merge_commit=?, merge_method=?, merged_at=?
-		 WHERE id = ?`,
+		 WHERE id = ? AND state != 'merged'`,
 		pr.Title, pr.Body, pr.State, pr.IsDraft, pr.SourceCommit, pr.TargetCommit, pr.MergeCommit, pr.MergeMethod, pr.MergedAt, pr.ID)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 // --- PR Comments ---

@@ -87,6 +87,12 @@ func (s *Server) buildGoSXUIHandler() http.Handler {
 			}
 			return repo, true
 		},
+		RepoReleasesEnabled: func(_ *http.Request, repo *models.Repository) bool {
+			return s.repoReleasesEnabled(repo)
+		},
+		AllowSemanticSearch: func(r *http.Request) bool {
+			return s.allowHostedSemanticSearch(r)
+		},
 		CanWriteRepo: func(r *http.Request, owner, repoName string) bool {
 			claims := auth.GetClaims(r.Context())
 			if claims == nil || claims.UserID <= 0 || s.repoSvc == nil {

@@ -50,8 +50,12 @@ func (w *WebhookWorker) processClaimedDeliveryJob(ctx context.Context, job *mode
 	}
 
 	hook, err := w.db.GetWebhook(jobCtx, job.RepoID, job.WebhookID)
+	attempt := job.AttemptCount
+	if attempt <= 0 {
+		attempt = 1
+	}
 	if err != nil {
-		w.finalizeFailedDeliveryJob(jobCtx, job, job.AttemptCount+1, fmt.Errorf("load webhook: %w", err))
+		w.finalizeFailedDeliveryJob(jobCtx, job, attempt, fmt.Errorf("load webhook: %w", err))
 		return
 	}
 
@@ -59,7 +63,6 @@ func (w *WebhookWorker) processClaimedDeliveryJob(ctx context.Context, job *mode
 	if svc == nil {
 		svc = &WebhookService{db: w.db, client: w.client}
 	}
-	attempt := job.AttemptCount + 1
 	_, err = svc.deliverAttempt(jobCtx, hook, job.Event, []byte(job.RequestBody), job.DeliveryUID, attempt, job.RedeliveryOfID)
 	if err == nil {
 		if completeErr := w.db.CompleteWebhookDeliveryJob(jobCtx, job.ID, attempt, webhookJobStatusDelivered, "", time.Now().UTC()); completeErr != nil {

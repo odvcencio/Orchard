@@ -564,7 +564,12 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 				// Prevent silent OAuth account takeover onto an unverified account or
 				// an account that already has password/passkey credentials: require the
 				// user to sign in and explicitly link the OAuth provider in /settings.
-				hasPasskey, _ := s.db.HasWebAuthnCredential(ctx, existing.ID)
+				hasPasskey, passkeyErr := s.db.HasWebAuthnCredential(ctx, existing.ID)
+				if passkeyErr != nil {
+					slog.Error("oauth check passkey failed", "provider", identityProvider, "user_id", existing.ID, "error", passkeyErr)
+					redirectErr("Unable to verify existing account credentials")
+					return
+				}
 				if !existing.EmailVerified || strings.TrimSpace(existing.PasswordHash) != "" || hasPasskey {
 					redirectErr("An account with that email already exists — sign in and link " + p.Name + " from Settings")
 					return
@@ -578,10 +583,16 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			username := s.allocateUniqueOAuthUsername(ctx, info.Username, emailNorm)
+			now := time.Now().UTC()
+			var verifiedAt *time.Time
+			if info.EmailVerified {
+				verifiedAt = &now
+			}
 			user = &models.User{
-				Username:      username,
-				Email:         emailNorm,
-				EmailVerified: info.EmailVerified,
+				Username:        username,
+				Email:           emailNorm,
+				EmailVerified:   info.EmailVerified,
+				EmailVerifiedAt: verifiedAt,
 			}
 			if err := s.db.CreateUser(ctx, user); err != nil {
 				slog.Error("oauth create user failed", "provider", identityProvider, "error", err)
@@ -590,8 +601,13 @@ func (s *Server) handleOAuthCallback(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		if info.EmailVerified && !user.EmailVerified {
-			_ = s.db.MarkEmailVerified(ctx, user.ID)
-			user.EmailVerified = true
+			if err := s.db.MarkEmailVerified(ctx, user.ID); err != nil {
+				slog.Error("oauth mark email verified failed", "provider", identityProvider, "user_id", user.ID, "error", err)
+			} else {
+				now := time.Now().UTC()
+				user.EmailVerified = true
+				user.EmailVerifiedAt = &now
+			}
 		}
 		if err := s.db.UpsertOAuthIdentity(ctx, &models.OAuthIdentity{
 			UserID:           user.ID,

@@ -15,13 +15,14 @@ var (
 )
 
 type Claims struct {
-	UserID      int64  `json:"user_id"`
-	Username    string `json:"username"`
-	SessionID   string `json:"session_id,omitempty"`
-	AgentName   string `json:"agent_name,omitempty"`
-	AgentType   string `json:"agent_type,omitempty"`
-	AgentScopes string `json:"agent_scopes,omitempty"`
-	AgentRepoID *int64 `json:"agent_repo_id,omitempty"`
+	UserID         int64  `json:"user_id"`
+	Username       string `json:"username"`
+	SessionID      string `json:"session_id,omitempty"`
+	AgentTokenHash string `json:"agent_token_hash,omitempty"`
+	AgentName      string `json:"agent_name,omitempty"`
+	AgentType      string `json:"agent_type,omitempty"`
+	AgentScopes    string `json:"agent_scopes,omitempty"`
+	AgentRepoID    *int64 `json:"agent_repo_id,omitempty"`
 	jwt.RegisteredClaims
 }
 

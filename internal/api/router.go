@@ -26,6 +26,7 @@ import (
 	"github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/internal/jobs"
 	"github.com/odvcencio/orchard/internal/service"
+	"github.com/odvcencio/orchard/pkg/grafthttp"
 )
 
 type Server struct {
@@ -902,7 +903,7 @@ func (s *Server) graftCoordRefs(next http.Handler, postUpdate func(context.Conte
 			// Prevalidate commit graphs through the protocol before applying any
 			// blob refs. Keep its response private until the remaining CAS writes finish.
 			body, _ := json.Marshal(other)
-			commitRequest := r.Clone(r.Context())
+			commitRequest := r.Clone(grafthttp.WithDeferPostRefUpdate(r.Context()))
 			commitRequest.Body = io.NopCloser(bytes.NewReader(body))
 			commitRequest.ContentLength = int64(len(body))
 			response := &graftCoordRefResponse{header: make(http.Header), status: http.StatusOK}
@@ -923,21 +924,29 @@ func (s *Server) graftCoordRefs(next http.Handler, postUpdate func(context.Conte
 			for i := len(appliedBlobs) - 1; i >= 0; i-- {
 				snap := appliedBlobs[i]
 				expected := snap.newHash
+				var rbErr error
 				if snap.oldHash == "" {
-					_ = store.Refs.Update(snap.refName, &expected, nil)
+					rbErr = store.Refs.Update(snap.refName, &expected, nil)
 				} else {
 					restore := snap.oldHash
-					_ = store.Refs.Update(snap.refName, &expected, &restore)
+					rbErr = store.Refs.Update(snap.refName, &expected, &restore)
+				}
+				if rbErr != nil {
+					slog.Error("coord ref batch rollback failed", "ref", snap.refName, "error", rbErr)
 				}
 			}
 			for i := len(otherSnapshots) - 1; i >= 0; i-- {
 				snap := otherSnapshots[i]
 				expected := snap.newHash
+				var rbErr error
 				if snap.oldHash == "" {
-					_ = store.Refs.Update(snap.refName, &expected, nil)
+					rbErr = store.Refs.Update(snap.refName, &expected, nil)
 				} else {
 					restore := snap.oldHash
-					_ = store.Refs.Update(snap.refName, &expected, &restore)
+					rbErr = store.Refs.Update(snap.refName, &expected, &restore)
+				}
+				if rbErr != nil {
+					slog.Error("coord batch commit-ref rollback failed", "ref", snap.refName, "error", rbErr)
 				}
 			}
 		}
@@ -965,6 +974,11 @@ func (s *Server) graftCoordRefs(next http.Handler, postUpdate func(context.Conte
 				newHash: *update.New,
 			})
 			updated[update.Name] = *update.New
+		}
+		for _, update := range other.Updates {
+			if update.New != nil {
+				postUpdate(r.Context(), owner, repo, update.Name, *update.New)
+			}
 		}
 		for _, pb := range preparedBlobs {
 			postUpdate(r.Context(), owner, repo, pb.update.Name, *pb.update.New)

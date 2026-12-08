@@ -86,12 +86,13 @@ func (q *Queue) RetryOrFail(ctx context.Context, job *models.IndexingJob, runErr
 	if job == nil {
 		return fmt.Errorf("indexing job is nil")
 	}
+	fencedCtx := database.WithExpectedJobAttempt(ctx, job.AttemptCount)
 	message := failureMessage(runErr)
 	if job.MaxAttempts > 0 && job.AttemptCount >= job.MaxAttempts {
-		return q.db.CompleteIndexingJob(ctx, job.ID, models.IndexJobFailed, message)
+		return q.db.CompleteIndexingJob(fencedCtx, job.ID, models.IndexJobFailed, message)
 	}
 	nextAttempt := time.Now().UTC().Add(q.retryDelay)
-	return q.db.RequeueIndexingJob(ctx, job.ID, message, nextAttempt)
+	return q.db.RequeueIndexingJob(fencedCtx, job.ID, message, nextAttempt)
 }
 
 func (q *Queue) Status(ctx context.Context, repoID int64, commitHash string) (*models.IndexingJob, error) {

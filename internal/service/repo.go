@@ -263,20 +263,28 @@ func (s *RepoService) Fork(ctx context.Context, sourceRepoID, ownerID int64, req
 	}
 	failFork := func(op string, err error) (*models.Repository, error) {
 		forkErr := fmt.Errorf("%s: %w", op, err)
-		if rollbackErr := s.rollbackForkCreate(fork.ID, fork.StoragePath); rollbackErr != nil {
+		if rollbackErr := s.rollbackForkCreate(ctx, fork.ID, fork.StoragePath); rollbackErr != nil {
 			return nil, fmt.Errorf("%w (rollback fork create: %v)", forkErr, rollbackErr)
 		}
 		return nil, forkErr
 	}
 
 	fork.StoragePath = s.storagePathForNewRepo(ctx, fork.ID)
-	if _, err := gotstore.Open(fork.StoragePath); err != nil {
+	forkStore, err := gotstore.Open(fork.StoragePath)
+	if err != nil {
 		return failFork("init fork store", err)
 	}
 
 	sourceStore, err := s.OpenStoreByID(ctx, sourceRepo.ID)
 	if err != nil {
 		return failFork("open source store", err)
+	}
+
+	// Snapshot source refs BEFORE copying objects so a concurrent source push
+	// cannot place a newer ref in the fork without the object it points to.
+	snapshottedRefs, err := sourceStore.Refs.List("")
+	if err != nil {
+		return failFork("snapshot source refs", err)
 	}
 
 	copyDirectoryFn := s.copyDirectoryFn
@@ -287,8 +295,16 @@ func (s *RepoService) Fork(ctx context.Context, sourceRepoID, ownerID int64, req
 	if err := copyDirectoryFn(filepath.Join(sourceStore.Root(), "objects"), filepath.Join(fork.StoragePath, "objects")); err != nil {
 		return failFork("copy objects", err)
 	}
-	if err := copyDirectoryFn(filepath.Join(sourceStore.Root(), "refs"), filepath.Join(fork.StoragePath, "refs")); err != nil {
-		return failFork("copy refs", err)
+	for refName, refHash := range snapshottedRefs {
+		if refHash == "" {
+			continue
+		}
+		if !forkStore.Objects.Has(refHash) {
+			return failFork("verify forked ref object", fmt.Errorf("ref %s points to missing object %s", refName, refHash))
+		}
+		if err := forkStore.Refs.Set(refName, refHash); err != nil {
+			return failFork("write forked ref", err)
+		}
 	}
 	gitrawSrc := filepath.Join(sourceStore.Root(), "gitraw")
 	if info, statErr := os.Stat(gitrawSrc); statErr == nil && info.IsDir() {
@@ -552,8 +568,12 @@ func nullableInt64Equal(left, right *int64) bool {
 	}
 }
 
-func (s *RepoService) rollbackForkCreate(repoID int64, storagePath string) error {
-	cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+func (s *RepoService) rollbackForkCreate(ctx context.Context, repoID int64, storagePath string) error {
+	baseCtx := context.Background()
+	if tenantID, ok := database.TenantIDFromContext(ctx); ok && tenantID != "" {
+		baseCtx = database.WithTenantID(baseCtx, tenantID)
+	}
+	cleanupCtx, cancel := context.WithTimeout(baseCtx, 5*time.Second)
 	defer cancel()
 
 	var rollbackErr error

@@ -22,6 +22,7 @@ import (
 	"github.com/odvcencio/gotreesitter"
 	"github.com/odvcencio/gotreesitter/grammargen"
 	"github.com/odvcencio/gotreesitter/grammars"
+	"github.com/odvcencio/orchard/internal/database"
 )
 
 var jsGrammarProviderOnce sync.Once
@@ -955,22 +956,33 @@ func (gr *GrammarRegistry) DiscoverOnDemand(ctx context.Context, owner, repo, re
 		return grammars.DetectLanguage(filename)
 	}
 
-	// Already scanned this repo?
+	tenantID, _ := database.TenantIDFromContext(ctx)
+	scanKey := tenantID + "/" + owner + "/" + repo + "@" + strings.TrimSpace(ref)
+
+	// Already scanned this tenant+repo+ref?
 	gr.mu.RLock()
-	alreadyScanned := gr.scanned[owner+"/"+repo]
+	alreadyScanned := gr.scanned[scanKey]
 	gr.mu.RUnlock()
 	if alreadyScanned {
 		return grammars.DetectLanguage(filename)
 	}
 
-	// Run scan in a goroutine with a generous background budget, and wait up to
-	// onDemandFastTimeout synchronously so normal grammars highlight immediately.
+	// Run scan in a goroutine with a generous background budget, preserving tenant
+	// context, and wait up to onDemandFastTimeout synchronously so normal grammars
+	// highlight immediately.
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
-		scanCtx, cancel := context.WithTimeout(context.Background(), backgroundTimeout)
+		baseCtx := context.Background()
+		if tenantID != "" {
+			baseCtx = database.WithTenantID(baseCtx, tenantID)
+		}
+		scanCtx, cancel := context.WithTimeout(baseCtx, backgroundTimeout)
 		defer cancel()
 		gr.ScanRepo(scanCtx, owner, repo, ref)
+		gr.mu.Lock()
+		gr.scanned[scanKey] = true
+		gr.mu.Unlock()
 	}()
 
 	wait := onDemandFastTimeout

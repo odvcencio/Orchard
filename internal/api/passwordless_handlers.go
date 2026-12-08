@@ -754,6 +754,19 @@ func (s *Server) handleFinishWebAuthnLogin(w http.ResponseWriter, r *http.Reques
 			jsonError(w, "passkey verification failed", http.StatusUnauthorized)
 			return
 		}
+		// Enforce cross-replica durable single-use challenge consumption via the
+		// database primary key on webauthn_sessions so a replayed assertion cannot
+		// succeed on another replica or after a server restart.
+		if err := s.db.CreateWebAuthnSession(r.Context(), &models.WebAuthnSession{
+			ID:        "disc:" + sha256Hex(disc.SessionData.Challenge),
+			UserID:    resolvedUser.ID,
+			Flow:      "discoverable_consumed",
+			DataJSON:  "{}",
+			ExpiresAt: time.Unix(disc.ExpiresAt, 0).UTC(),
+		}); err != nil {
+			jsonError(w, "passkey challenge already used", http.StatusUnauthorized)
+			return
+		}
 		user = resolvedUser
 	} else {
 		sessionRec, err := s.db.ConsumeWebAuthnSession(r.Context(), sessionID, "login", time.Now().UTC())

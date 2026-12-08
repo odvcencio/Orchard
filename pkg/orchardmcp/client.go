@@ -34,23 +34,49 @@ func NewClient() (*Client, error) {
 	if err != nil {
 		return nil, err
 	}
+	trimmed := strings.TrimRight(baseURL, "/")
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
+		baseURL: trimmed,
 		token:   token,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: strictMCPOriginRedirectPolicy(trimmed),
 		},
 	}, nil
 }
 
 // NewHTTPClient creates a Client with an explicit base URL and token.
 func NewHTTPClient(baseURL, token string) *Client {
+	trimmed := strings.TrimRight(baseURL, "/")
 	return &Client{
-		baseURL: strings.TrimRight(baseURL, "/"),
+		baseURL: trimmed,
 		token:   token,
 		httpClient: &http.Client{
-			Timeout: 30 * time.Second,
+			Timeout:       30 * time.Second,
+			CheckRedirect: strictMCPOriginRedirectPolicy(trimmed),
 		},
+	}
+}
+
+func strictMCPOriginRedirectPolicy(baseURL string) func(req *http.Request, via []*http.Request) error {
+	wantOrigin := normalizeOrigin(baseURL)
+	return func(req *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("stopped after 10 redirects")
+		}
+		if req.URL == nil || (!strings.EqualFold(req.URL.Scheme, "http") && !strings.EqualFold(req.URL.Scheme, "https")) {
+			return fmt.Errorf("redirect to disallowed scheme")
+		}
+		prev := via[len(via)-1]
+		if prev.URL != nil && strings.EqualFold(prev.URL.Scheme, "https") && !strings.EqualFold(req.URL.Scheme, "https") {
+			return fmt.Errorf("refusing HTTPS to HTTP redirect")
+		}
+		if normalizeOrigin(req.URL.String()) != wantOrigin {
+			req.Header.Del("Authorization")
+			req.Header.Del("Proxy-Authorization")
+			req.Header.Del("Cookie")
+		}
+		return nil
 	}
 }
 
@@ -240,9 +266,13 @@ func (c *Client) do(req *http.Request) (json.RawMessage, error) {
 	}
 	defer resp.Body.Close()
 
-	body, err := io.ReadAll(resp.Body)
+	const maxMCPResponseBytes = 32 << 20
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxMCPResponseBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if int64(len(body)) > maxMCPResponseBytes {
+		return nil, fmt.Errorf("response exceeds %d byte limit", maxMCPResponseBytes)
 	}
 
 	if resp.StatusCode == http.StatusNoContent {

@@ -1,13 +1,16 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
+	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/orchard/internal/auth"
 	"github.com/odvcencio/orchard/internal/service"
 )
@@ -62,6 +65,15 @@ func (s *Server) handleCreateCommit(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reqCtx := context.WithoutCancel(r.Context())
+	req.OnSuccess = func(branch string, _ object.Hash, _ object.Hash) {
+		ctx, cancel := context.WithTimeout(reqCtx, 15*time.Second)
+		defer cancel()
+		if err := s.prSvc.DismissStaleReviews(ctx, repo.ID, branch); err != nil {
+			slog.Error("web commit: dismiss stale reviews", "error", err, "repo_id", repo.ID, "branch", branch)
+		}
+	}
+
 	jobID, err := s.editSvc.CreateCommit(r.Context(), store, req, claims.UserID)
 	if err != nil {
 		writeAppErr(w, err)
@@ -76,7 +88,7 @@ func (s *Server) handleCreateCommit(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleCreateBranch(w http.ResponseWriter, r *http.Request) {
 	claims := auth.GetClaims(r.Context())
-	_, ok := s.authorizeRepoActionRequest(w, r, repoActionPush)
+	repo, ok := s.authorizeRepoActionRequest(w, r, repoActionPush)
 	if !ok {
 		return
 	}
@@ -99,6 +111,13 @@ func (s *Server) handleCreateBranch(w http.ResponseWriter, r *http.Request) {
 		slog.Error("open store", "error", err)
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return
+	}
+
+	branchReqCtx := context.WithoutCancel(r.Context())
+	req.BeforePush = func(sourceHash object.Hash) error {
+		ctx, cancel := context.WithTimeout(branchReqCtx, 15*time.Second)
+		defer cancel()
+		return s.validateProtectedRefUpdate(ctx, repo.ID, "heads/"+req.Name, "", sourceHash)
 	}
 
 	jobID, err := s.editSvc.CreateBranch(r.Context(), store, req, claims.UserID)

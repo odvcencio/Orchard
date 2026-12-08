@@ -23,7 +23,37 @@ const maxStoredSidecarBytes = 512 << 20
 var (
 	sidecarWriteSeed  = maphash.MakeSeed()
 	sidecarWriteLocks [64]sync.Mutex
+
+	sidecarVerifyMu    sync.RWMutex
+	sidecarVerifyCache = make(map[string]verifiedSidecarStamp)
 )
+
+type verifiedSidecarStamp struct {
+	size        int64
+	modTimeNano int64
+}
+
+func isSidecarVerificationCached(absPath string, size, modTimeNano int64) bool {
+	sidecarVerifyMu.RLock()
+	stamp, ok := sidecarVerifyCache[absPath]
+	sidecarVerifyMu.RUnlock()
+	return ok && stamp.size == size && stamp.modTimeNano == modTimeNano
+}
+
+func recordSidecarVerification(absPath string, size, modTimeNano int64) {
+	sidecarVerifyMu.Lock()
+	if len(sidecarVerifyCache) >= 4096 {
+		clear(sidecarVerifyCache)
+	}
+	sidecarVerifyCache[absPath] = verifiedSidecarStamp{size: size, modTimeNano: modTimeNano}
+	sidecarVerifyMu.Unlock()
+}
+
+func invalidateSidecarVerification(absPath string) {
+	sidecarVerifyMu.Lock()
+	delete(sidecarVerifyCache, absPath)
+	sidecarVerifyMu.Unlock()
+}
 
 var _ grafthttp.SidecarStore = (*RepoStore)(nil)
 
@@ -77,6 +107,11 @@ func (rs *RepoStore) ListSidecars() ([]grafthttp.SidecarInfo, error) {
 		if !info.Mode().IsRegular() || info.Size() <= 0 || info.Size() > maxStoredSidecarBytes {
 			return nil, fmt.Errorf("%w: invalid GTQV sidecar %q (size=%d)", grafthttp.ErrInvalidSidecar, name, info.Size())
 		}
+		absPath := filepath.Join(dir, name)
+		if isSidecarVerificationCached(absPath, info.Size(), info.ModTime().UnixNano()) {
+			entries = append(entries, grafthttp.SidecarInfo{Name: name, Size: info.Size()})
+			continue
+		}
 		file, err := root.Open(name)
 		if err != nil {
 			return nil, err
@@ -92,6 +127,7 @@ func (rs *RepoStore) ListSidecars() ([]grafthttp.SidecarInfo, error) {
 		if err := remote.VerifyPackSidecar(remote.PackSidecar{Name: name, Data: data}); err != nil {
 			return nil, fmt.Errorf("%w: %v", grafthttp.ErrInvalidSidecar, err)
 		}
+		recordSidecarVerification(absPath, info.Size(), info.ModTime().UnixNano())
 		entries = append(entries, grafthttp.SidecarInfo{Name: name, Size: int64(len(data))})
 	}
 	return entries, nil
@@ -164,7 +200,11 @@ func (rs *RepoStore) WriteSidecar(name string, data []byte) error {
 			return fmt.Errorf("%w: duplicate name %q", grafthttp.ErrInvalidSidecar, name)
 		}
 	}
-	return remote.ImportPackSidecars(dir, []remote.PackSidecar{sidecar})
+	if err := remote.ImportPackSidecars(dir, []remote.PackSidecar{sidecar}); err != nil {
+		return err
+	}
+	invalidateSidecarVerification(filepath.Join(dir, name))
+	return nil
 }
 
 func (rs *RepoStore) sidecarPackDir() (string, error) {

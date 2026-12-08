@@ -49,14 +49,20 @@ func NewSSHServer(
 
 	config := &ssh.ServerConfig{
 		PublicKeyCallback: func(conn ssh.ConnMetadata, pubKey ssh.PublicKey) (*ssh.Permissions, error) {
-			userID, username, err := authenticate(context.Background(), conn.User(), pubKey)
+			tenantID, sshUser := parseTenantSSHUser(conn.User())
+			authCtx := context.Background()
+			if tenantID != "" {
+				authCtx = database.WithTenantID(authCtx, tenantID)
+			}
+			userID, username, err := authenticate(authCtx, sshUser, pubKey)
 			if err != nil {
 				return nil, err
 			}
 			return &ssh.Permissions{
 				Extensions: map[string]string{
-					"orchard_user_id":  fmt.Sprintf("%d", userID),
-					"orchard_username": strings.TrimSpace(username),
+					"orchard_user_id":   fmt.Sprintf("%d", userID),
+					"orchard_username":  strings.TrimSpace(username),
+					"orchard_tenant_id": tenantID,
 				},
 			}, nil
 		},
@@ -214,6 +220,11 @@ func (s *SSHServer) runExec(conn *ssh.ServerConn, ch ssh.Channel, command string
 
 	write := service == "git-receive-pack"
 	ctx := auth.SetClaims(context.Background(), claims)
+	if conn != nil && conn.Permissions != nil {
+		if tenantID := strings.TrimSpace(conn.Permissions.Extensions["orchard_tenant_id"]); tenantID != "" {
+			ctx = database.WithTenantID(ctx, tenantID)
+		}
+	}
 	if err := s.authorize(ctx, owner, repo, claims, write); err != nil {
 		_, _ = io.WriteString(ch.Stderr(), "fatal: "+err.Error()+"\n")
 		return 128
@@ -227,7 +238,7 @@ func (s *SSHServer) runExec(conn *ssh.ServerConn, ch ssh.Channel, command string
 
 	switch service {
 	case "git-upload-pack":
-		if err := s.backend.UploadPack(ctx, repoID, ch, ch); err != nil {
+		if err := s.backend.UploadPack(withStatefulSSHContext(ctx), repoID, ch, ch); err != nil {
 			_, _ = io.WriteString(ch.Stderr(), "fatal: "+err.Error()+"\n")
 			return 1
 		}

@@ -268,12 +268,13 @@ func (s *Server) agentTokenMiddleware(next http.Handler) http.Handler {
 		)
 
 		claims := &auth.Claims{
-			UserID:      token.UserID,
-			Username:    user.Username,
-			AgentName:   token.Name,
-			AgentType:   token.AgentType,
-			AgentScopes: token.Scopes,
-			AgentRepoID: token.RepoID,
+			UserID:         token.UserID,
+			Username:       user.Username,
+			AgentTokenHash: token.TokenHash,
+			AgentName:      token.Name,
+			AgentType:      token.AgentType,
+			AgentScopes:    token.Scopes,
+			AgentRepoID:    token.RepoID,
 		}
 		ctx := auth.SetClaims(r.Context(), claims)
 		next.ServeHTTP(w, r.WithContext(ctx))

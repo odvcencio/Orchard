@@ -10,12 +10,19 @@ import (
 )
 
 const (
-	defaultWebAuthnOrigin      = "http://localhost:3001"
+	defaultWebAuthnOrigin      = "http://localhost:3000"
 	defaultWebAuthnDisplayName = "orchard"
 )
 
 func initWebAuthn() *webauthn.WebAuthn {
 	origin := strings.TrimSpace(os.Getenv("ORCHARD_WEBAUTHN_ORIGIN"))
+	if origin == "" {
+		if baseURL := strings.TrimSpace(os.Getenv("ORCHARD_BASE_URL")); baseURL != "" {
+			if parsed, err := url.Parse(baseURL); err == nil && parsed.Scheme != "" && parsed.Host != "" {
+				origin = parsed.Scheme + "://" + parsed.Host
+			}
+		}
+	}
 	if origin == "" {
 		origin = defaultWebAuthnOrigin
 	}

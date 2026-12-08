@@ -642,8 +642,12 @@ func (u *UI) pageRepoReleases(ctx *server.Context, owner, repoName string) gosx.
 		return errNode
 	}
 	r := ctx.Request
+	releasesAllowed := true
+	if u.deps.RepoReleasesEnabled != nil {
+		releasesAllowed = u.deps.RepoReleasesEnabled(r, repo)
+	}
 	var releases []service.Release
-	if u.deps.ReleaseSvc != nil {
+	if releasesAllowed && u.deps.ReleaseSvc != nil {
 		releases, _ = u.deps.ReleaseSvc.List(r.Context(), repo)
 	}
 	tags, _ := u.deps.BrowseSvc.ListTags(r.Context(), owner, repoName)
@@ -737,6 +741,14 @@ func (u *UI) pageRepoForksOrStars(ctx *server.Context, owner, repoName, mode str
 	if mode == "forks" && u.deps.DB != nil {
 		forks, _ := u.deps.DB.ListRepositoryForksPage(ctx.Request.Context(), repo.ID, 50, 0)
 		for _, f := range forks {
+			if f.IsPrivate {
+				if u.deps.CanReadRepo == nil {
+					continue
+				}
+				if _, canRead := u.deps.CanReadRepo(ctx.Request, f.OwnerName, f.Name); !canRead {
+					continue
+				}
+			}
 			rows = append(rows, gosx.El("tr", gosx.El("td", gosx.El("a", gosx.Attrs(gosx.Attr("href", "/"+f.OwnerName+"/"+f.Name), gosx.Attr("style", "color:var(--primary);font-weight:600")), gosx.Text(f.OwnerName+"/"+f.Name)))))
 		}
 	} else if u.deps.DB != nil {

@@ -2,7 +2,6 @@ package gitinterop
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -201,12 +200,15 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 		})
 	}
 
-	packData, err := io.ReadAll(br)
+	packData, err := io.ReadAll(io.LimitReader(br, maxPackWireBytes+1))
 	if err != nil {
 		if isRequestTooLarge(err) {
 			return writeReceivePackError(w, "request too large", useSideband)
 		}
 		return writeReceivePackError(w, "read packfile error", useSideband)
+	}
+	if int64(len(packData)) > maxPackWireBytes {
+		return writeReceivePackError(w, "packfile exceeds maximum allowed size", useSideband)
 	}
 
 	if len(packData) > 0 {
@@ -240,7 +242,7 @@ func (b *orchardBackend) ReceivePack(ctx context.Context, repoID string, w io.Wr
 			baseObjectCache[baseGitHash] = resolved
 			return resolved, true, nil
 		}
-		objects, err := ParsePackfileWithBaseResolver(bytes.NewReader(packData), resolveBaseObject)
+		objects, err := ParsePackfileBytesWithBaseResolver(packData, resolveBaseObject)
 		if err != nil {
 			sendReceivePackResult(w, fmt.Sprintf("unpack error: %v", err), nil, nil, useSideband)
 			return nil
@@ -549,6 +551,9 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 
 	// Read post-flush negotiation lines (have <sha> ... done) so incremental
 	// fetches exclude commits, trees, and blobs the client already possesses.
+	statefulSSH := isStatefulSSHContext(ctx)
+	sentNAK := false
+	roundHaves := 0
 	for {
 		line, err := githttp.ReadPktLine(br)
 		if err != nil {
@@ -559,6 +564,11 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 			break
 		}
 		if line == nil {
+			if statefulSSH && roundHaves > 0 {
+				_, _ = w.Write(githttp.PktLine("NAK\n"))
+				roundHaves = 0
+				sentNAK = true
+			}
 			continue
 		}
 		s := strings.TrimSpace(string(line))
@@ -566,6 +576,7 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 			fields := strings.Fields(s)
 			if len(fields) >= 2 {
 				haves = append(haves, GitHash(fields[1]))
+				roundHaves++
 			}
 			continue
 		}
@@ -650,6 +661,12 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 			sentGit[gitID] = true
 			sentGot[m] = true
 			packObjects = append(packObjects, PackfileObject{Type: gitType, Data: gitData})
+			// Ensure every raw Git tree/parent/child referenced by a preserved
+			// Git commit or tree is also emitted by its exact Git SHA-1 (covering
+			// mode-only Git tree changes that share one native Graft tree hash).
+			if gitType == OBJ_COMMIT || gitType == OBJ_TREE {
+				appendReachableRawGitObjects(store, gitType, gitData, sentGit, &packObjects)
+			}
 		}
 		if uploadErr != nil {
 			break
@@ -666,7 +683,9 @@ func (b *orchardBackend) UploadPack(ctx context.Context, repoID string, w io.Wri
 		}
 	}
 
-	w.Write(githttp.PktLine("NAK\n"))
+	if !sentNAK {
+		w.Write(githttp.PktLine("NAK\n"))
+	}
 
 	if len(packObjects) == 0 {
 		return nil

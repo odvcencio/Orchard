@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"sort"
 	"strconv"
@@ -732,7 +733,14 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 	// interleave and leave partially-applied ref states.
 	batchLock := &h.refBatchLocks[uint64(repoID)%uint64(len(h.refBatchLocks))]
 	batchLock.Lock()
-	defer batchLock.Unlock()
+	batchUnlocked := false
+	unlockBatch := func() {
+		if !batchUnlocked {
+			batchUnlocked = true
+			batchLock.Unlock()
+		}
+	}
+	defer unlockBatch()
 
 	// Pre-flight validation across every update in the batch before mutating any
 	// ref so policy or stale-CAS errors never leave earlier refs partially applied.
@@ -778,11 +786,15 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 		for i := len(appliedUpdates) - 1; i >= 0; i-- {
 			prev := appliedUpdates[i]
 			expected := prev.New
+			var rbErr error
 			if prev.Old == "" {
-				_ = refsStore.Update(prev.Name, &expected, nil)
+				rbErr = refsStore.Update(prev.Name, &expected, nil)
 			} else {
 				restore := prev.Old
-				_ = refsStore.Update(prev.Name, &expected, &restore)
+				rbErr = refsStore.Update(prev.Name, &expected, &restore)
+			}
+			if rbErr != nil {
+				slog.Error("grafthttp: ref batch rollback failed", "repo_id", repoID, "ref", prev.Name, "error", rbErr)
 			}
 		}
 	}
@@ -831,13 +843,31 @@ func (h *Handler) handleUpdateRefs(w http.ResponseWriter, r *http.Request) {
 		appliedUpdates = append(appliedUpdates, RefUpdate{Name: u.Name, Old: pu.currentHash, New: target})
 	}
 
-	if h.hooks.OnRefsUpdated != nil && len(appliedUpdates) > 0 {
+	// Release the repository batch lock before dispatching post-commit hooks so
+	// webhooks/indexing never stall unrelated ref writes.
+	unlockBatch()
+
+	if h.hooks.OnRefsUpdated != nil && len(appliedUpdates) > 0 && !isDeferPostRefUpdate(r.Context()) {
 		// Best-effort; errors do not abort the response.
 		_ = h.hooks.OnRefsUpdated(r.Context(), repoID, appliedUpdates)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
 	json.NewEncoder(w).Encode(map[string]any{"status": "ok", "updated": applied})
+}
+
+type deferPostRefUpdateKey struct{}
+
+// WithDeferPostRefUpdate returns a context instructing grafthttp's ref batch
+// handler to skip invoking OnRefsUpdated so an outer multi-ref coordinator
+// (such as mixed commit+coord batches) can fire hooks only after full commit.
+func WithDeferPostRefUpdate(ctx context.Context) context.Context {
+	return context.WithValue(ctx, deferPostRefUpdateKey{}, true)
+}
+
+func isDeferPostRefUpdate(ctx context.Context) bool {
+	v, _ := ctx.Value(deferPostRefUpdateKey{}).(bool)
+	return v
 }
 
 // writeJSONError writes a structured JSON error response.
@@ -1100,6 +1130,25 @@ func validateCommitClosure(store ObjectStore, root object.Hash) error {
 	seenCommits := make(map[object.Hash]struct{})
 	seenTrees := make(map[object.Hash]struct{})
 	seenEntityLists := make(map[object.Hash]struct{})
+	verifiedTypes := make(map[object.Hash]object.ObjectType)
+
+	checkTypedObject := func(h object.Hash, want object.ObjectType) error {
+		if got, ok := verifiedTypes[h]; ok {
+			if got != want {
+				return fmt.Errorf("object %s has type %s, expected %s", h, got, want)
+			}
+			return nil
+		}
+		got, _, err := store.Read(h)
+		if err != nil {
+			return fmt.Errorf("missing %s %s: %w", want, h, err)
+		}
+		verifiedTypes[h] = got
+		if got != want {
+			return fmt.Errorf("object %s has type %s, expected %s", h, got, want)
+		}
+		return nil
+	}
 
 	validateEntityList := func(listHash object.Hash) error {
 		if listHash == "" {
@@ -1121,8 +1170,11 @@ func validateCommitClosure(store ObjectStore, root object.Hash) error {
 			return fmt.Errorf("unmarshal entity list %s: %w", listHash, err)
 		}
 		for _, ref := range el.EntityRefs {
-			if ref == "" || !store.Has(ref) {
-				return fmt.Errorf("entity list %s missing entity %s", listHash, ref)
+			if ref == "" {
+				return fmt.Errorf("entity list %s contains empty entity ref", listHash)
+			}
+			if err := checkTypedObject(ref, object.TypeEntity); err != nil {
+				return fmt.Errorf("entity list %s: %w", listHash, err)
 			}
 		}
 		return nil
@@ -1159,8 +1211,8 @@ func validateCommitClosure(store ObjectStore, root object.Hash) error {
 			if e.BlobHash == "" {
 				return fmt.Errorf("tree entry %q missing blob hash", e.Name)
 			}
-			if !store.Has(e.BlobHash) {
-				return fmt.Errorf("tree entry %q missing blob %s", e.Name, e.BlobHash)
+			if err := checkTypedObject(e.BlobHash, object.TypeBlob); err != nil {
+				return fmt.Errorf("tree entry %q: %w", e.Name, err)
 			}
 			if e.EntityListHash != "" {
 				if err := validateEntityList(e.EntityListHash); err != nil {

@@ -430,7 +430,7 @@ func (s *DiffService) EntityHistory(ctx context.Context, owner, repo, ref, stabl
 		return nil, fmt.Errorf("resolve ref: %w", err)
 	}
 	if s.lineageSvc != nil {
-		has, err := s.db.HasEntityVersionsForCommit(ctx, repoModel.ID, string(head))
+		has, err := s.lineageSvc.isCommitIndexed(ctx, repoModel.ID, string(head))
 		if err != nil {
 			return nil, err
 		}

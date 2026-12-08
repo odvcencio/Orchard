@@ -163,10 +163,29 @@ func (s *server) handleRequest(req rpcRequest) (any, *rpcError) {
 	}
 }
 
+func readBoundedMCPLine(r *bufio.Reader, maxBytes int) (string, error) {
+	var buf []byte
+	for {
+		chunk, err := r.ReadSlice('\n')
+		if len(buf)+len(chunk) > maxBytes {
+			return "", fmt.Errorf("message exceeds %d byte limit", maxBytes)
+		}
+		buf = append(buf, chunk...)
+		if err == bufio.ErrBufferFull {
+			continue
+		}
+		if err != nil {
+			return string(buf), err
+		}
+		return string(buf), nil
+	}
+}
+
 func (s *server) readMessage() ([]byte, bool, error) {
 	const maxMessageSize = 10 << 20 // 10MB
+	const maxHeaderLineSize = 64 << 10
 	for {
-		line, err := s.reader.ReadString('\n')
+		line, err := readBoundedMCPLine(s.reader, maxMessageSize)
 		if err != nil && !(err == io.EOF && strings.TrimSpace(line) != "") {
 			return nil, false, err
 		}
@@ -176,9 +195,6 @@ func (s *server) readMessage() ([]byte, bool, error) {
 				return nil, false, io.EOF
 			}
 			continue
-		}
-		if len(line) > maxMessageSize {
-			return nil, false, fmt.Errorf("message exceeds %d byte limit", maxMessageSize)
 		}
 		if line[0] == '{' || line[0] == '[' {
 			return []byte(line), false, nil
@@ -191,9 +207,9 @@ func (s *server) readMessage() ([]byte, bool, error) {
 		if err != nil {
 			return nil, true, fmt.Errorf("invalid content-length: %s", sizeStr)
 		}
-		// Read until blank line separator.
+		// Read until blank line separator with bounded header line size.
 		for {
-			sep, err := s.reader.ReadString('\n')
+			sep, err := readBoundedMCPLine(s.reader, maxHeaderLineSize)
 			if err != nil {
 				return nil, true, err
 			}

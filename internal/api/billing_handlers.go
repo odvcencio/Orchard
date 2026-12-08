@@ -163,10 +163,25 @@ type polarSubscriptionGrants map[string]*time.Time
 // upserts are idempotent, so retrying after a failed write repairs the set.
 var polarEntitlementLocks [64]sync.Mutex
 
+type userEntitlementLocker interface {
+	WithUserEntitlementLock(ctx context.Context, userID int64, fn func(context.Context) error) error
+}
+
 func (s *Server) upsertPolarPlanEntitlements(ctx context.Context, privateRepos *models.UserEntitlement, data map[string]any, update polarEntitlementUpdate, sets polarProductSets) error {
 	lock := &polarEntitlementLocks[privateRepos.UserID%int64(len(polarEntitlementLocks))]
 	lock.Lock()
 	defer lock.Unlock()
+
+	run := func(lockCtx context.Context) error {
+		return s.upsertPolarPlanEntitlementsLocked(lockCtx, privateRepos, data, update, sets)
+	}
+	if locker, ok := s.db.(userEntitlementLocker); ok {
+		return locker.WithUserEntitlementLock(ctx, privateRepos.UserID, run)
+	}
+	return run(ctx)
+}
+
+func (s *Server) upsertPolarPlanEntitlementsLocked(ctx context.Context, privateRepos *models.UserEntitlement, data map[string]any, update polarEntitlementUpdate, sets polarProductSets) error {
 
 	current, err := s.db.GetUserEntitlements(ctx, privateRepos.UserID)
 	if err != nil {

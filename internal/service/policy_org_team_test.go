@@ -169,10 +169,11 @@ func TestEvaluateMergeGateResolvesOrgTeamOwners(t *testing.T) {
 	}
 
 	if err := db.CreatePRReview(ctx, &models.PRReview{
-		PRID:     pr.ID,
-		AuthorID: reviewer.ID,
-		State:    models.ReviewStateApproved,
-		Body:     "looks good",
+		PRID:       pr.ID,
+		AuthorID:   reviewer.ID,
+		State:      models.ReviewStateApproved,
+		Body:       "looks good",
+		CommitHash: string(featureCommitHash),
 	}); err != nil {
 		t.Fatal(err)
 	}

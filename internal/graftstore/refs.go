@@ -171,6 +171,11 @@ func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Has
 			_ = root.Remove(lockRel)
 			return fmt.Errorf("delete ref %s: %w", name, err)
 		}
+		if err := syncParentDir(filepath.Join(r.dir, osRel)); err != nil {
+			f.Close()
+			_ = root.Remove(lockRel)
+			return fmt.Errorf("delete ref %s: sync parent: %w", name, err)
+		}
 		if err := f.Close(); err != nil {
 			_ = root.Remove(lockRel)
 			return fmt.Errorf("close ref lock %s: %w", lockRel, err)
@@ -185,6 +190,11 @@ func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Has
 		_ = root.Remove(lockRel)
 		return fmt.Errorf("write ref lock %s: %w", lockRel, err)
 	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		_ = root.Remove(lockRel)
+		return fmt.Errorf("sync ref lock %s: %w", lockRel, err)
+	}
 	if err := f.Close(); err != nil {
 		_ = root.Remove(lockRel)
 		return fmt.Errorf("close ref lock %s: %w", lockRel, err)
@@ -193,7 +203,23 @@ func (r *Refs) Update(name string, expectedOld *object.Hash, newHash *object.Has
 		_ = root.Remove(lockRel)
 		return fmt.Errorf("rename ref lock %s: %w", lockRel, err)
 	}
+	if err := syncParentDir(filepath.Join(r.dir, osRel)); err != nil {
+		return fmt.Errorf("rename ref lock %s: sync parent: %w", lockRel, err)
+	}
 	return nil
+}
+
+func syncParentDir(targetPath string) error {
+	d, err := os.Open(filepath.Dir(targetPath))
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // Delete removes a reference.

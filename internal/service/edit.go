@@ -24,11 +24,12 @@ type FileChange struct {
 }
 
 type CreateCommitRequest struct {
-	Branch     string       `json:"branch"`
-	Message    string       `json:"message"`
-	Author     string       `json:"author"`
-	Changes    []FileChange `json:"changes"`
-	ParentHash string       `json:"parent_hash,omitempty"`
+	Branch     string                                                 `json:"branch"`
+	Message    string                                                 `json:"message"`
+	Author     string                                                 `json:"author"`
+	Changes    []FileChange                                           `json:"changes"`
+	ParentHash string                                                 `json:"parent_hash,omitempty"`
+	OnSuccess  func(branch string, oldHash, newHash object.Hash)      `json:"-"`
 }
 
 type CommitResult struct {
@@ -38,8 +39,9 @@ type CommitResult struct {
 }
 
 type CreateBranchRequest struct {
-	Name      string `json:"name"`
-	SourceRef string `json:"source_ref"`
+	Name       string                                `json:"name"`
+	SourceRef  string                                `json:"source_ref"`
+	BeforePush func(sourceHash object.Hash) error    `json:"-"`
 }
 
 type BranchResult struct {
@@ -236,6 +238,9 @@ func (s *EditService) runCommitJob(jobID string, store *gotstore.RepoStore, req 
 		s.jobStore.SetFailed(jobID, "branch has diverged", "conflict")
 		return
 	}
+	if req.OnSuccess != nil {
+		req.OnSuccess(req.Branch, parentHash, commitHash)
+	}
 
 	s.jobStore.SetCompleted(jobID, CommitResult{
 		CommitHash:   string(commitHash),
@@ -370,6 +375,13 @@ func (s *EditService) runBranchJob(jobID string, store *gotstore.RepoStore, req 
 	if err != nil {
 		s.jobStore.SetFailed(jobID, fmt.Sprintf("resolve ref %q: %v", req.SourceRef, err), "ref_not_found")
 		return
+	}
+
+	if req.BeforePush != nil {
+		if gateErr := req.BeforePush(sourceHash); gateErr != nil {
+			s.jobStore.SetFailed(jobID, gateErr.Error(), "policy_blocked")
+			return
+		}
 	}
 
 	s.jobStore.SetRunning(jobID, "creating branch")

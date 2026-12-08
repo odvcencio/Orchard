@@ -73,6 +73,23 @@ func (s *CodeIntelService) EntityEdit(ctx context.Context, owner, repo string, r
 		return nil, err
 	}
 
+	// Capture destination branch existence and expected old hash at admission so
+	// a concurrent branch deletion is never silently undone by falling back to
+	// expected-absent creation.
+	refName := "heads/" + branch
+	expectedOld := commitHash
+	if existingHash, getErr := store.Refs.Get(refName); getErr != nil {
+		if !errors.Is(getErr, os.ErrNotExist) && !strings.Contains(strings.ToLower(getErr.Error()), "no such file") {
+			return nil, fmt.Errorf("read target branch ref: %w", getErr)
+		}
+		if req.Branch == "" || req.Branch == req.Ref {
+			return nil, fmt.Errorf("target branch %q does not exist", branch)
+		}
+		expectedOld = ""
+	} else {
+		expectedOld = existingHash
+	}
+
 	commit, err := store.Objects.ReadCommit(commitHash)
 	if err != nil {
 		return nil, fmt.Errorf("read commit: %w", err)
@@ -181,16 +198,8 @@ func (s *CodeIntelService) EntityEdit(ctx context.Context, owner, repo string, r
 		return nil, fmt.Errorf("write commit: %w", err)
 	}
 
-	// Update the branch ref using CAS against the exact commit we built the
-	// edit from (or expected-absent "" when creating a brand new branch).
-	refName := "heads/" + branch
-	expectedOld := commitHash
-	if _, getErr := store.Refs.Get(refName); getErr != nil {
-		if !errors.Is(getErr, os.ErrNotExist) && !strings.Contains(strings.ToLower(getErr.Error()), "no such file") {
-			return nil, fmt.Errorf("read target branch ref: %w", getErr)
-		}
-		expectedOld = ""
-	}
+	// Update the branch ref using CAS against the exact expected old hash
+	// captured at admission.
 	if err := store.Refs.Update(refName, &expectedOld, &newCommitHash); err != nil {
 		var mismatch *gotstore.RefCASMismatchError
 		if errors.As(err, &mismatch) {

@@ -85,6 +85,8 @@ type Deps struct {
 	CanReadRepo         func(r *http.Request, owner, repo string) (*models.Repository, bool)
 	CanWriteRepo        func(r *http.Request, owner, repo string) bool
 	CanManageRepo       func(r *http.Request, owner, repo string) bool
+	RepoReleasesEnabled func(r *http.Request, repo *models.Repository) bool
+	AllowSemanticSearch func(r *http.Request) bool
 	CurrentUser         func(r *http.Request) *models.User
 	AuthCapabilities    func() AuthCapabilitiesSnapshot
 	BillingPlans        func() BillingPlansSnapshot

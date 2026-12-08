@@ -288,15 +288,18 @@ func (s *SQLiteDB) CompleteIndexingJob(ctx context.Context, jobID int64, status 
 	default:
 		return fmt.Errorf("unsupported terminal status %q", status)
 	}
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE indexing_jobs
+	query := `UPDATE indexing_jobs
 		 SET status = ?,
 			 last_error = ?,
 			 completed_at = CURRENT_TIMESTAMP,
 			 updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = ?`,
-		status, trimmedErr, jobID, models.IndexJobInProgress,
-	)
+		 WHERE id = ? AND status = ?`
+	args := []any{status, trimmedErr, jobID, models.IndexJobInProgress}
+	if attempt, ok := ExpectedJobAttemptFromContext(ctx); ok {
+		query += ` AND attempt_count = ?`
+		args = append(args, attempt)
+	}
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -316,8 +319,7 @@ func (s *SQLiteDB) RequeueIndexingJob(ctx context.Context, jobID int64, errMsg s
 		nextAttemptAt = time.Now().UTC()
 	}
 	nextAttempt := sqliteTimestamp(nextAttemptAt)
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE indexing_jobs
+	query := `UPDATE indexing_jobs
 		 SET status = CASE
 				 WHEN attempt_count >= max_attempts THEN ?
 				 ELSE ?
@@ -333,9 +335,13 @@ func (s *SQLiteDB) RequeueIndexingJob(ctx context.Context, jobID int64, errMsg s
 				 ELSE NULL
 			 END,
 			 updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ? AND status = ?`,
-		models.IndexJobFailed, models.IndexJobQueued, trimmedErr, nextAttempt, jobID, models.IndexJobInProgress,
-	)
+		 WHERE id = ? AND status = ?`
+	args := []any{models.IndexJobFailed, models.IndexJobQueued, trimmedErr, nextAttempt, jobID, models.IndexJobInProgress}
+	if attempt, ok := ExpectedJobAttemptFromContext(ctx); ok {
+		query += ` AND attempt_count = ?`
+		args = append(args, attempt)
+	}
+	res, err := s.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -527,7 +533,7 @@ func (s *SQLiteDB) ListEntityVersionsByCommit(ctx context.Context, repoID int64,
 	rows, err := s.db.QueryContext(ctx,
 		`SELECT repo_id, stable_id, commit_hash, path, entity_hash, body_hash, name, decl_kind, receiver, created_at
 		 FROM entity_versions
-		 WHERE repo_id = ? AND commit_hash = ?
+		 WHERE repo_id = ? AND commit_hash = ? AND stable_id != '` + LineageCompleteMarker + `'
 		 ORDER BY path, entity_hash`,
 		repoID, commitHash)
 	if err != nil {
@@ -547,7 +553,7 @@ func (s *SQLiteDB) ListEntityVersionsByCommit(ctx context.Context, repoID int64,
 }
 
 func (s *SQLiteDB) CountEntityVersionsByCommitFiltered(ctx context.Context, repoID int64, commitHash, stableID, name, bodyHash string) (int, error) {
-	query := `SELECT COUNT(*) FROM entity_versions WHERE repo_id = ? AND commit_hash = ?`
+	query := `SELECT COUNT(*) FROM entity_versions WHERE repo_id = ? AND commit_hash = ? AND stable_id != '` + LineageCompleteMarker + `'`
 	args := []any{repoID, commitHash}
 	if strings.TrimSpace(stableID) != "" {
 		query += ` AND stable_id = ?`
@@ -579,7 +585,7 @@ func (s *SQLiteDB) ListEntityVersionsByCommitFilteredPage(ctx context.Context, r
 
 	query := `SELECT repo_id, stable_id, commit_hash, path, entity_hash, body_hash, name, decl_kind, receiver, created_at
 		 FROM entity_versions
-		 WHERE repo_id = ? AND commit_hash = ?`
+		 WHERE repo_id = ? AND commit_hash = ? AND stable_id != '` + LineageCompleteMarker + `'`
 	args := []any{repoID, commitHash}
 	if strings.TrimSpace(stableID) != "" {
 		query += ` AND stable_id = ?`
@@ -618,6 +624,20 @@ func (s *SQLiteDB) HasEntityVersionsForCommit(ctx context.Context, repoID int64,
 	err := s.db.QueryRowContext(ctx,
 		`SELECT 1 FROM entity_versions WHERE repo_id = ? AND commit_hash = ? LIMIT 1`,
 		repoID, commitHash).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (s *SQLiteDB) HasLineageCompleteMarker(ctx context.Context, repoID int64, commitHash string) (bool, error) {
+	var one int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT 1 FROM entity_versions WHERE repo_id = ? AND commit_hash = ? AND stable_id = ? LIMIT 1`,
+		repoID, commitHash, LineageCompleteMarker).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}

@@ -111,8 +111,21 @@ func (s *CodeIntelService) GrepStructural(ctx context.Context, owner, repo, ref 
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 
-	var results []GrepResult
+	const (
+		maxGrepScannedBytes = 64 << 20
+		maxGrepResults      = 2000
+	)
+	var (
+		results      []GrepResult
+		scannedBytes int
+	)
 	for _, fe := range files {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if scannedBytes >= maxGrepScannedBytes || len(results) >= maxGrepResults {
+			break
+		}
 		if !grepPathMatches(fe.Path, req.PathPattern) {
 			continue
 		}
@@ -133,6 +146,7 @@ func (s *CodeIntelService) GrepStructural(ctx context.Context, owner, repo, ref 
 		if err != nil {
 			continue
 		}
+		scannedBytes += len(blob.Data)
 		if grepSkipBlob(blob.Data) {
 			continue
 		}
@@ -147,6 +161,9 @@ func (s *CodeIntelService) GrepStructural(ctx context.Context, owner, repo, ref 
 		entities := extractEntitiesForGrep(fe.Path, blob.Data)
 
 		for _, m := range matches {
+			if len(results) >= maxGrepResults {
+				break
+			}
 			gr := grepResultFromMatch(fe.Path, blob.Data, m, entities)
 			results = append(results, gr)
 		}
@@ -175,8 +192,23 @@ func (s *CodeIntelService) GrepStructuralReplace(ctx context.Context, owner, rep
 	}
 	sort.Slice(files, func(i, j int) bool { return files[i].Path < files[j].Path })
 
-	var results []GrepReplaceResult
+	const (
+		maxReplaceScannedBytes = 64 << 20
+		maxReplaceResults      = 2000
+		maxReplaceOutputBytes  = 16 << 20
+	)
+	var (
+		results      []GrepReplaceResult
+		scannedBytes int
+		outputBytes  int
+	)
 	for _, fe := range files {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if scannedBytes >= maxReplaceScannedBytes || len(results) >= maxReplaceResults || outputBytes >= maxReplaceOutputBytes {
+			break
+		}
 		if !grepPathMatches(fe.Path, req.PathPattern) {
 			continue
 		}
@@ -196,6 +228,7 @@ func (s *CodeIntelService) GrepStructuralReplace(ctx context.Context, owner, rep
 		if err != nil {
 			continue
 		}
+		scannedBytes += len(blob.Data)
 		if grepSkipBlob(blob.Data) {
 			continue
 		}
@@ -222,9 +255,14 @@ func (s *CodeIntelService) GrepStructuralReplace(ctx context.Context, owner, rep
 		}
 
 		for _, edit := range rr.Edits {
+			if len(results) >= maxReplaceResults || outputBytes >= maxReplaceOutputBytes {
+				break
+			}
 			startLine := byteOffsetToLine(blob.Data, edit.StartByte) + 1
 			endLine := byteOffsetToLine(blob.Data, edit.EndByte) + 1
 			matchedText := safeSlice(blob.Data, edit.StartByte, edit.EndByte)
+			replText := string(edit.Replacement)
+			outputBytes += len(matchedText) + len(replText)
 
 			captures := make(map[string]string)
 			if m, ok := matchByStart[edit.StartByte]; ok {
@@ -241,7 +279,7 @@ func (s *CodeIntelService) GrepStructuralReplace(ctx context.Context, owner, rep
 				EndLine:     endLine,
 				MatchedText: matchedText,
 				Captures:    captures,
-				Replacement: string(edit.Replacement),
+				Replacement: replText,
 				EntityName:  eName,
 				EntityKind:  eKind,
 				EntityKey:   eKey,

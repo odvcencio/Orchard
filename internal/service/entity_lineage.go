@@ -34,6 +34,17 @@ type entitySnapshot struct {
 	Receiver   string
 }
 
+type lineageCompletionStore interface {
+	HasLineageCompleteMarker(ctx context.Context, repoID int64, commitHash string) (bool, error)
+}
+
+func (s *EntityLineageService) isCommitIndexed(ctx context.Context, repoID int64, commitHash string) (bool, error) {
+	if cs, ok := s.db.(lineageCompletionStore); ok {
+		return cs.HasLineageCompleteMarker(ctx, repoID, commitHash)
+	}
+	return s.db.HasEntityVersionsForCommit(ctx, repoID, commitHash)
+}
+
 // IndexCommit assigns stable entity identities for a commit and its ancestors.
 func (s *EntityLineageService) IndexCommit(ctx context.Context, repoID int64, store *gotstore.RepoStore, commitHash object.Hash) error {
 	seen := make(map[object.Hash]bool)
@@ -44,7 +55,7 @@ func (s *EntityLineageService) IndexCommit(ctx context.Context, repoID int64, st
 		}
 		seen[h] = true
 
-		done, err := s.db.HasEntityVersionsForCommit(ctx, repoID, string(h))
+		done, err := s.isCommitIndexed(ctx, repoID, string(h))
 		if err == nil && done {
 			return nil
 		}
@@ -64,7 +75,7 @@ func (s *EntityLineageService) IndexCommit(ctx context.Context, repoID int64, st
 }
 
 func (s *EntityLineageService) indexCommitEntities(ctx context.Context, repoID int64, store *gotstore.RepoStore, commitHash object.Hash, commit *object.CommitObj) error {
-	done, err := s.db.HasEntityVersionsForCommit(ctx, repoID, string(commitHash))
+	done, err := s.isCommitIndexed(ctx, repoID, string(commitHash))
 	if err == nil && done {
 		return nil
 	}
@@ -72,20 +83,42 @@ func (s *EntityLineageService) indexCommitEntities(ctx context.Context, repoID i
 	if err != nil {
 		return err
 	}
-	if handled {
-		return nil
-	}
+	if !handled {
+		snapshots, err := collectEntitySnapshots(store.Objects, commit.TreeHash, "")
+		if err != nil {
+			return err
+		}
 
-	snapshots, err := collectEntitySnapshots(store.Objects, commit.TreeHash, "")
-	if err != nil {
+		parentVersions, err := s.listParentEntityVersions(ctx, repoID, commit.Parents)
+		if err != nil {
+			return err
+		}
+		if err := s.persistEntitySnapshots(ctx, repoID, string(commitHash), snapshots, parentVersions); err != nil {
+			return err
+		}
+	}
+	// Mark lineage indexing complete ONLY after every entity version for this
+	// commit has been persisted (including commits with zero entities).
+	if err := s.db.UpsertEntityIdentity(ctx, &models.EntityIdentity{
+		RepoID:          repoID,
+		StableID:        database.LineageCompleteMarker,
+		Name:            database.LineageCompleteMarker,
+		DeclKind:        "marker",
+		FirstSeenCommit: string(commitHash),
+		LastSeenCommit:  string(commitHash),
+	}); err != nil {
 		return err
 	}
-
-	parentVersions, err := s.listParentEntityVersions(ctx, repoID, commit.Parents)
-	if err != nil {
-		return err
-	}
-	return s.persistEntitySnapshots(ctx, repoID, string(commitHash), snapshots, parentVersions)
+	return s.db.SetEntityVersion(ctx, &models.EntityVersion{
+		RepoID:     repoID,
+		StableID:   database.LineageCompleteMarker,
+		CommitHash: string(commitHash),
+		Path:       "",
+		EntityHash: database.LineageCompleteMarker,
+		BodyHash:   "",
+		Name:       database.LineageCompleteMarker,
+		DeclKind:   "marker",
+	})
 }
 
 func (s *EntityLineageService) indexCommitEntitiesSingleParentIncremental(ctx context.Context, repoID int64, store *gotstore.RepoStore, commitHash object.Hash, commit *object.CommitObj) (bool, error) {

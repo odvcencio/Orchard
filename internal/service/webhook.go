@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -71,19 +72,62 @@ func (s *WebhookService) InitPQCKey(keyPath string) error {
 		return nil
 	}
 	if data, err := os.ReadFile(keyPath); err == nil {
-		if key, parseErr := pqc.ParsePrivateKeyPEM(data); parseErr == nil {
-			s.pqcMu.Lock()
-			s.pqcKey = key
-			s.pqcMu.Unlock()
-			return nil
+		key, parseErr := pqc.ParsePrivateKeyPEM(data)
+		if parseErr != nil {
+			return fmt.Errorf("parse webhook PQC signing key %q: %w", keyPath, parseErr)
 		}
+		s.pqcMu.Lock()
+		s.pqcKey = key
+		s.pqcMu.Unlock()
+		return nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read webhook PQC signing key %q: %w", keyPath, err)
 	}
+
 	key, _, err := pqc.GenerateHybridKeypair()
 	if err != nil {
 		return err
 	}
-	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err == nil {
-		_ = os.WriteFile(keyPath, key.MarshalPEM(), 0o600)
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o755); err != nil {
+		return fmt.Errorf("mkdir webhook PQC key dir: %w", err)
+	}
+	// Create exclusively with O_EXCL so concurrent replicas never overwrite each
+	// other's signing identity; if another replica won, reload the winning key.
+	f, createErr := os.OpenFile(keyPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if createErr != nil {
+		if errors.Is(createErr, os.ErrExist) {
+			data, readErr := os.ReadFile(keyPath)
+			if readErr != nil {
+				return fmt.Errorf("reload concurrent webhook PQC key %q: %w", keyPath, readErr)
+			}
+			winner, parseErr := pqc.ParsePrivateKeyPEM(data)
+			if parseErr != nil {
+				return fmt.Errorf("parse concurrent webhook PQC key %q: %w", keyPath, parseErr)
+			}
+			s.pqcMu.Lock()
+			s.pqcKey = winner
+			s.pqcMu.Unlock()
+			return nil
+		}
+		return fmt.Errorf("create webhook PQC key %q: %w", keyPath, createErr)
+	}
+	pemBytes := key.MarshalPEM()
+	if _, err := f.Write(pemBytes); err != nil {
+		_ = f.Close()
+		_ = os.Remove(keyPath)
+		return fmt.Errorf("write webhook PQC key %q: %w", keyPath, err)
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		_ = os.Remove(keyPath)
+		return fmt.Errorf("sync webhook PQC key %q: %w", keyPath, err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close webhook PQC key %q: %w", keyPath, err)
+	}
+	if d, err := os.Open(filepath.Dir(keyPath)); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
 	}
 	s.pqcMu.Lock()
 	s.pqcKey = key

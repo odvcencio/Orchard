@@ -189,7 +189,7 @@ func (p *PostgresDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time)
 			 LIMIT 1
 		 )
 		 UPDATE webhook_delivery_jobs j
-		 SET status = 'in_progress', started_at = $1, updated_at = NOW()
+		 SET status = 'in_progress', attempt_count = j.attempt_count + 1, started_at = $1, updated_at = NOW()
 		 FROM next_job
 		 WHERE j.id = next_job.id
 		 RETURNING j.id, j.repo_id, j.webhook_id, j.tenant_id, j.event, j.delivery_uid, j.request_body, j.redelivery_of_id, j.status, j.attempt_count, j.max_attempts, j.last_error, j.next_attempt_at, j.created_at, j.updated_at, j.started_at, j.completed_at`,
@@ -226,30 +226,42 @@ func (p *PostgresDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time)
 }
 
 func (p *PostgresDB) CompleteWebhookDeliveryJob(ctx context.Context, jobID int64, attemptCount int, status, lastError string, completedAt time.Time) error {
-	_, err := p.db.ExecContext(ctx,
+	res, err := p.db.ExecContext(ctx,
 		`UPDATE webhook_delivery_jobs
 		 SET status = $1, attempt_count = $2, last_error = $3, completed_at = $4, updated_at = NOW()
-		 WHERE id = $5`,
+		 WHERE id = $5 AND status = 'in_progress' AND attempt_count = $2`,
 		status,
 		attemptCount,
 		lastError,
 		completedAt,
 		jobID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (p *PostgresDB) RequeueWebhookDeliveryJob(ctx context.Context, jobID int64, attemptCount int, lastError string, nextAttemptAt time.Time) error {
-	_, err := p.db.ExecContext(ctx,
+	res, err := p.db.ExecContext(ctx,
 		`UPDATE webhook_delivery_jobs
 		 SET status = 'queued', attempt_count = $1, last_error = $2, next_attempt_at = $3, started_at = NULL, updated_at = NOW()
-		 WHERE id = $4`,
+		 WHERE id = $4 AND status = 'in_progress' AND attempt_count = $1`,
 		attemptCount,
 		lastError,
 		nextAttemptAt,
 		jobID,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (p *PostgresDB) CreateInterestSignup(ctx context.Context, signup *models.InterestSignup) error {

@@ -4,14 +4,32 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"net/http"
 	"strconv"
 	"strings"
 
 	"github.com/odvcencio/graft/pkg/object"
+	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/pkg/grafthttp"
 )
+
+func repoLockID(ctx context.Context, owner, repo string) int64 {
+	h := fnv.New64a()
+	if tenantID, ok := database.TenantIDFromContext(ctx); ok && tenantID != "" {
+		_, _ = h.Write([]byte(tenantID))
+	}
+	_, _ = h.Write([]byte{0})
+	_, _ = h.Write([]byte(strings.ToLower(owner)))
+	_, _ = h.Write([]byte{'/'})
+	_, _ = h.Write([]byte(strings.ToLower(repo)))
+	id := int64(h.Sum64() & 0x7fffffffffffffff)
+	if id == 0 {
+		return 1
+	}
+	return id
+}
 
 // Handler is the Orchard-specific adapter for the Graft HTTP protocol.
 //
@@ -77,10 +95,11 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 		lazyStore,
 		grafthttp.Hooks{
 			AuthorizeWithStatus: func(r *http.Request, write bool) (int64, int, error) {
-				if h.authorize == nil {
-					return syntheticRepoID, http.StatusOK, nil
-				}
 				owner, repo := ownerRepoFromCtx(r.Context())
+				lockID := repoLockID(r.Context(), owner, repo)
+				if h.authorize == nil {
+					return lockID, http.StatusOK, nil
+				}
 				status, authErr := h.authorize(r, owner, repo, write)
 				if authErr != nil {
 					// If the auth layer returns 404, check whether the repo actually
@@ -94,7 +113,7 @@ func (h *Handler) RegisterRoutes(mux *http.ServeMux) {
 					}
 					return 0, status, authErr
 				}
-				return syntheticRepoID, http.StatusOK, nil
+				return lockID, http.StatusOK, nil
 			},
 			ValidateRef: func(ctx context.Context, _ int64, name string, old, new object.Hash) error {
 				if h.validateRef == nil {

@@ -36,6 +36,7 @@ func ParsePackfile(r io.Reader) ([]PackfileObject, error) {
 }
 
 const (
+	maxPackWireBytes          int64 = 256 << 20 // 256 MiB raw compressed packfile wire cap
 	maxPackObjectBytes        int64 = 128 << 20 // 128 MiB per inflated object
 	maxPackTotalInflatedBytes int64 = 512 << 20 // 512 MiB total inflated bytes per packfile
 )
@@ -44,10 +45,21 @@ const (
 // If resolver is provided, it can resolve ref-delta base objects by hash when
 // the base object is not included in the current pack.
 func ParsePackfileWithBaseResolver(r io.Reader, resolver BaseObjectResolver) ([]PackfileObject, error) {
-	// Read entire packfile into memory for trailer verification and offset-based delta resolution.
-	all, err := io.ReadAll(r)
+	all, err := io.ReadAll(io.LimitReader(r, maxPackWireBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read packfile: %w", err)
+	}
+	if int64(len(all)) > maxPackWireBytes {
+		return nil, fmt.Errorf("packfile exceeds maximum wire size (%d bytes)", maxPackWireBytes)
+	}
+	return ParsePackfileBytesWithBaseResolver(all, resolver)
+}
+
+// ParsePackfileBytesWithBaseResolver parses an already-buffered packfile slice
+// without making a second full-pack allocation.
+func ParsePackfileBytesWithBaseResolver(all []byte, resolver BaseObjectResolver) ([]PackfileObject, error) {
+	if int64(len(all)) > maxPackWireBytes {
+		return nil, fmt.Errorf("packfile exceeds maximum wire size (%d bytes)", maxPackWireBytes)
 	}
 	if len(all) < 32 {
 		return nil, fmt.Errorf("packfile too short (%d bytes)", len(all))

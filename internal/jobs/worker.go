@@ -7,6 +7,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/models"
 )
 
@@ -153,7 +154,8 @@ func (w *WorkerPool) runWorker(ctx context.Context, workerID int) {
 			continue
 		}
 
-		if err := w.queue.Complete(ctx, job.ID); err != nil {
+		fencedCtx := database.WithExpectedJobAttempt(ctx, job.AttemptCount)
+		if err := w.queue.Complete(fencedCtx, job.ID); err != nil {
 			w.logger.Error("index worker complete failed", "worker_id", workerID, "job_id", job.ID, "error", err)
 		}
 	}

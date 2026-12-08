@@ -266,15 +266,18 @@ func (p *PostgresDB) CompleteIndexingJob(ctx context.Context, jobID int64, statu
 	default:
 		return fmt.Errorf("unsupported terminal status %q", status)
 	}
-	res, err := p.db.ExecContext(ctx,
-		`UPDATE indexing_jobs
+	query := `UPDATE indexing_jobs
 		 SET status = $1,
 			 last_error = $2,
 			 completed_at = NOW(),
 			 updated_at = NOW()
-		 WHERE id = $3 AND status = $4`,
-		status, trimmedErr, jobID, models.IndexJobInProgress,
-	)
+		 WHERE id = $3 AND status = $4`
+	args := []any{status, trimmedErr, jobID, models.IndexJobInProgress}
+	if attempt, ok := ExpectedJobAttemptFromContext(ctx); ok {
+		query += ` AND attempt_count = $5`
+		args = append(args, attempt)
+	}
+	res, err := p.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -293,8 +296,7 @@ func (p *PostgresDB) RequeueIndexingJob(ctx context.Context, jobID int64, errMsg
 	if nextAttemptAt.IsZero() {
 		nextAttemptAt = time.Now().UTC()
 	}
-	res, err := p.db.ExecContext(ctx,
-		`UPDATE indexing_jobs
+	query := `UPDATE indexing_jobs
 		 SET status = CASE
 				 WHEN attempt_count >= max_attempts THEN $1
 				 ELSE $2
@@ -310,9 +312,13 @@ func (p *PostgresDB) RequeueIndexingJob(ctx context.Context, jobID int64, errMsg
 				 ELSE NULL
 			 END,
 			 updated_at = NOW()
-		 WHERE id = $5 AND status = $6`,
-		models.IndexJobFailed, models.IndexJobQueued, trimmedErr, nextAttemptAt, jobID, models.IndexJobInProgress,
-	)
+		 WHERE id = $5 AND status = $6`
+	args := []any{models.IndexJobFailed, models.IndexJobQueued, trimmedErr, nextAttemptAt, jobID, models.IndexJobInProgress}
+	if attempt, ok := ExpectedJobAttemptFromContext(ctx); ok {
+		query += ` AND attempt_count = $7`
+		args = append(args, attempt)
+	}
+	res, err := p.db.ExecContext(ctx, query, args...)
 	if err != nil {
 		return err
 	}
@@ -519,7 +525,7 @@ func (p *PostgresDB) ListEntityVersionsByCommit(ctx context.Context, repoID int6
 	rows, err := p.db.QueryContext(ctx,
 		`SELECT repo_id, stable_id, commit_hash, path, entity_hash, body_hash, name, decl_kind, receiver, created_at
 		 FROM entity_versions
-		 WHERE repo_id = $1 AND commit_hash = $2
+		 WHERE repo_id = $1 AND commit_hash = $2 AND stable_id != '` + LineageCompleteMarker + `'
 		 ORDER BY path, entity_hash`,
 		repoID, commitHash)
 	if err != nil {
@@ -539,7 +545,7 @@ func (p *PostgresDB) ListEntityVersionsByCommit(ctx context.Context, repoID int6
 }
 
 func (p *PostgresDB) CountEntityVersionsByCommitFiltered(ctx context.Context, repoID int64, commitHash, stableID, name, bodyHash string) (int, error) {
-	query := `SELECT COUNT(*) FROM entity_versions WHERE repo_id = $1 AND commit_hash = $2`
+	query := `SELECT COUNT(*) FROM entity_versions WHERE repo_id = $1 AND commit_hash = $2 AND stable_id != '` + LineageCompleteMarker + `'`
 	args := []any{repoID, commitHash}
 	if strings.TrimSpace(stableID) != "" {
 		args = append(args, stableID)
@@ -571,7 +577,7 @@ func (p *PostgresDB) ListEntityVersionsByCommitFilteredPage(ctx context.Context,
 
 	query := `SELECT repo_id, stable_id, commit_hash, path, entity_hash, body_hash, name, decl_kind, receiver, created_at
 		 FROM entity_versions
-		 WHERE repo_id = $1 AND commit_hash = $2`
+		 WHERE repo_id = $1 AND commit_hash = $2 AND stable_id != '` + LineageCompleteMarker + `'`
 	args := []any{repoID, commitHash}
 	if strings.TrimSpace(stableID) != "" {
 		args = append(args, stableID)
@@ -612,6 +618,20 @@ func (p *PostgresDB) HasEntityVersionsForCommit(ctx context.Context, repoID int6
 	err := p.db.QueryRowContext(ctx,
 		`SELECT 1 FROM entity_versions WHERE repo_id = $1 AND commit_hash = $2 LIMIT 1`,
 		repoID, commitHash).Scan(&one)
+	if err == sql.ErrNoRows {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+func (p *PostgresDB) HasLineageCompleteMarker(ctx context.Context, repoID int64, commitHash string) (bool, error) {
+	var one int
+	err := p.db.QueryRowContext(ctx,
+		`SELECT 1 FROM entity_versions WHERE repo_id = $1 AND commit_hash = $2 AND stable_id = $3 LIMIT 1`,
+		repoID, commitHash, LineageCompleteMarker).Scan(&one)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}

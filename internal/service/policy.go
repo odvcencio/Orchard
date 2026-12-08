@@ -960,7 +960,7 @@ func latestReviewsByAuthor(reviews []models.PRReview, headCommit string) map[int
 	headCommit = strings.TrimSpace(headCommit)
 	latestByAuthor := make(map[int64]models.PRReview, len(reviews))
 	for _, r := range reviews {
-		if headCommit != "" && strings.TrimSpace(r.CommitHash) != "" && strings.TrimSpace(r.CommitHash) != headCommit {
+		if headCommit != "" && strings.TrimSpace(r.CommitHash) != headCommit {
 			continue
 		}
 		prev, exists := latestByAuthor[r.AuthorID]
@@ -997,7 +997,7 @@ func evaluateRequiredChecks(required []string, runs []models.PRCheckRun, headCom
 
 	latestByName := make(map[string]models.PRCheckRun, len(runs))
 	for _, run := range runs {
-		if headCommit != "" && strings.TrimSpace(run.HeadCommit) != "" && strings.TrimSpace(run.HeadCommit) != headCommit {
+		if headCommit != "" && strings.TrimSpace(run.HeadCommit) != headCommit {
 			continue
 		}
 		if _, exists := latestByName[run.Name]; !exists {

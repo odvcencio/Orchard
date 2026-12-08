@@ -211,7 +211,7 @@ func (s *SQLiteDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time) (
 
 	res, err := tx.ExecContext(ctx,
 		`UPDATE webhook_delivery_jobs
-		 SET status = 'in_progress', started_at = ?, updated_at = CURRENT_TIMESTAMP
+		 SET status = 'in_progress', attempt_count = attempt_count + 1, started_at = ?, updated_at = CURRENT_TIMESTAMP
 		 WHERE id = ? AND (status = 'queued' OR (status = 'in_progress' AND started_at IS NOT NULL AND started_at <= ?))`,
 		now,
 		job.ID,
@@ -225,6 +225,7 @@ func (s *SQLiteDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time) (
 		return nil, nil
 	}
 	job.Status = "in_progress"
+	job.AttemptCount++
 	job.StartedAt = &now
 
 	if err := tx.Commit(); err != nil {
@@ -234,30 +235,44 @@ func (s *SQLiteDB) ClaimWebhookDeliveryJob(ctx context.Context, now time.Time) (
 }
 
 func (s *SQLiteDB) CompleteWebhookDeliveryJob(ctx context.Context, jobID int64, attemptCount int, status, lastError string, completedAt time.Time) error {
-	_, err := s.db.ExecContext(ctx,
+	res, err := s.db.ExecContext(ctx,
 		`UPDATE webhook_delivery_jobs
 		 SET status = ?, attempt_count = ?, last_error = ?, completed_at = ?, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ?`,
+		 WHERE id = ? AND status = 'in_progress' AND attempt_count = ?`,
 		status,
 		attemptCount,
 		lastError,
 		completedAt,
 		jobID,
+		attemptCount,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *SQLiteDB) RequeueWebhookDeliveryJob(ctx context.Context, jobID int64, attemptCount int, lastError string, nextAttemptAt time.Time) error {
-	_, err := s.db.ExecContext(ctx,
+	res, err := s.db.ExecContext(ctx,
 		`UPDATE webhook_delivery_jobs
 		 SET status = 'queued', attempt_count = ?, last_error = ?, next_attempt_at = ?, started_at = NULL, updated_at = CURRENT_TIMESTAMP
-		 WHERE id = ?`,
+		 WHERE id = ? AND status = 'in_progress' AND attempt_count = ?`,
 		attemptCount,
 		lastError,
 		nextAttemptAt,
 		jobID,
+		attemptCount,
 	)
-	return err
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return sql.ErrNoRows
+	}
+	return nil
 }
 
 func (s *SQLiteDB) CreateInterestSignup(ctx context.Context, signup *models.InterestSignup) error {

@@ -10,6 +10,7 @@ import (
 
 	"github.com/odvcencio/graft/pkg/object"
 	"github.com/odvcencio/orchard/internal/auth"
+	"github.com/odvcencio/orchard/internal/database"
 	"github.com/odvcencio/orchard/internal/gitinterop"
 	"github.com/odvcencio/orchard/internal/graftstore"
 	"github.com/odvcencio/orchard/internal/service"
@@ -77,14 +78,18 @@ func (s *Server) NewGitSSHServer(signers []ssh.Signer) (*gitinterop.SSHServer, e
 		s.runWebhookAsync(ctx, "emit push webhook event", []any{"repo_id", repoID, "ref", refName}, func(taskCtx context.Context) error {
 			return s.webhookSvc.EmitPushEvent(taskCtx, repoID, owner, repo, pusherUsername, pusherUserID, refs)
 		})
+		scanBaseCtx := context.Background()
+		if tenantID, ok := database.TenantIDFromContext(ctx); ok && tenantID != "" {
+			scanBaseCtx = database.WithTenantID(scanBaseCtx, tenantID)
+		}
 		go func() {
 			if s.grammarRegistry != nil {
-				scanCtx, scanCancel := context.WithTimeout(context.Background(), 30*time.Second)
+				scanCtx, scanCancel := context.WithTimeout(scanBaseCtx, 30*time.Second)
 				defer scanCancel()
 				s.grammarRegistry.ScanRepo(scanCtx, owner, repo, branch)
 			}
 		}()
-		s.pushMirrorSvc.SyncRepoAsync(repoID, owner, repo)
+		s.pushMirrorSvc.SyncRepoAsyncWithContext(ctx, repoID, owner, repo)
 	})
 
 	return sshServer, nil

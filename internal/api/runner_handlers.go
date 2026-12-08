@@ -243,6 +243,16 @@ func (s *Server) handleUpsertPRCheckRunByRunnerToken(w http.ResponseWriter, r *h
 		jsonError(w, msg, statusCode)
 		return
 	}
+	if strings.TrimSpace(run.HeadCommit) == "" {
+		if store, openErr := s.repoSvc.OpenStore(r.Context(), repo.OwnerName, repo.Name); openErr == nil {
+			if h, refErr := store.Refs.Get("heads/" + pr.SourceBranch); refErr == nil && strings.TrimSpace(string(h)) != "" {
+				run.HeadCommit = string(h)
+			}
+		}
+		if strings.TrimSpace(run.HeadCommit) == "" {
+			run.HeadCommit = strings.TrimSpace(pr.SourceCommit)
+		}
+	}
 	if err := s.prSvc.UpsertPRCheckRun(r.Context(), run); err != nil {
 		jsonError(w, "internal error", http.StatusInternalServerError)
 		return

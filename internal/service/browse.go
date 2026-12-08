@@ -29,6 +29,7 @@ type FileEntry struct {
 	Path           string `json:"path"`
 	BlobHash       string `json:"blob_hash"`
 	EntityListHash string `json:"entity_list_hash,omitempty"`
+	Mode           string `json:"mode,omitempty"`
 }
 
 // CommitInfo is a summary of a commit for API responses.
@@ -598,6 +599,7 @@ func flattenTree(store *object.Store, treeHash object.Hash, prefix string) ([]Fi
 				Path:           fullPath,
 				BlobHash:       string(e.BlobHash),
 				EntityListHash: string(e.EntityListHash),
+				Mode:           e.Mode,
 			})
 		}
 	}

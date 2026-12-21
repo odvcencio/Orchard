@@ -21,7 +21,7 @@ require (
 	gopkg.in/yaml.v3 v3.0.1
 	m31labs.dev/arbiter v1.15.1
 	m31labs.dev/canopy v0.19.0
-	m31labs.dev/gosx v0.62.0
+	m31labs.dev/gosx v0.64.0
 	m31labs.dev/mdpp v0.6.3
 	modernc.org/sqlite v1.64.0
 )
@@ -69,7 +69,7 @@ require (
 	google.golang.org/grpc v1.85.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
 	m31labs.dev/prism v0.1.3 // indirect
-	m31labs.dev/selena v0.6.1 // indirect
+	m31labs.dev/selena v0.10.0 // indirect
 	m31labs.dev/turboquant v0.3.0 // indirect
 	modernc.org/libc v1.80.1 // indirect
 	modernc.org/mathutil v1.7.1 // indirect

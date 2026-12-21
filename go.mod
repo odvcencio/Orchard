@@ -19,7 +19,7 @@ require (
 	golang.org/x/crypto v0.60.0
 	golang.org/x/sync v0.25.0
 	gopkg.in/yaml.v3 v3.0.1
-	m31labs.dev/arbiter v1.15.1
+	m31labs.dev/arbiter v1.18.0
 	m31labs.dev/canopy v0.19.0
 	m31labs.dev/gosx v0.62.0
 	m31labs.dev/mdpp v0.6.3
